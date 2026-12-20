@@ -1,0 +1,18 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.tmp
+# Tauri / frontend (kiosk, Phase 3+)
+node_modules/
+apps/ggclient-kiosk/src-tauri/target/
+apps/ggclient-kiosk/dist/
+apps/ggclient-kiosk/src-tauri/gen/
+# Local state / secrets — never commit
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+*.toml.local
+agent.toml
+device-token*

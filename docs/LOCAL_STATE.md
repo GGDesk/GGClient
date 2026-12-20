@@ -1,0 +1,49 @@
+# GGClient Local State — SQLite schema, recovery and offline design
+
+Store: `rusqlite` (bundled SQLite), WAL journal mode, `foreign_keys = ON`, `busy_timeout = 5000`. File: `%ProgramData%\GGClient\agent.db` (dev override via config/env for tests). Migrations: `PRAGMA user_version` 0 → N applied in one transaction at startup; each migration is a Rust function in `ggclient-agent-storage`. No plaintext secrets ever in this database.
+
+## Schema (v1)
+
+| Table | Purpose / key columns |
+|---|---|
+| `meta` | `key` PK, `value` — `installation_id` (random UUID, created once), `agent_version_seen` |
+| `provisioning` | single row: `pc_id`, `tenant_id`, `branch_id`, `pc_name`, `api_base_url`, `token_ciphertext` BLOB (DPAPI), `token_fingerprint` (first 16 hex of SHA-256(token) — diagnostics only, not usable as a credential), `provisioned_at`, `last_validated_at` |
+| `api_state` | single row: `last_heartbeat_request_at`, `last_heartbeat_server_received_at` (from API `received_at` — the trusted clock anchor), `last_status`, `consecutive_failures`, `next_retry_at`, `credential_state` (`ok\|invalid\|unknown`) |
+| `pc_snapshot` | single row: `raw_json` (last `/device/me` pc object), `status`, `active_session_json`, `received_at` |
+| `game_assignments` | PK `(pc_id, game_id)`: `installation_id` (stable local id per pc+game, generated on first sight), `name`, `artwork_url`, `description`, `enabled`, `exe_path`, `launch_args`, `working_dir`, `is_installed_server`, plus Agent-observed `health_status` (`unknown\|valid\|missing\|invalid`) and `health_checked_at` (filled Phase 2; `unknown` in Phase 1) |
+| `pending_commands` | PK `command_id`: `pc_id`, `command_type`, `payload_json`, `received_at`, `executed_at`, `execution_result_json` — the execute-once store |
+| `command_outbox` | PK `command_id` FK: `success`, `result_json`, `ack_attempts`, `last_ack_at`, `acked_at` (null until server confirms) |
+| `local_sessions` | PK `session_id`: `customer_id`, `pc_id`, `reserved_seconds`, `server_started_at`, `server_expires_at`, `state` (`active\|ending\|ended\|expired`), `allowance_anchor_server_time`, `anchor_monotonic_ms` — populated in Phase 3/5; table exists in v1 so recovery logic is exercised early |
+| `offline_events` | queued outbound events awaiting reconciliation (Phase 5): `id` PK, `event_type`, `payload_json`, `idempotency_key` UNIQUE, `created_local_at`, `sent_at` |
+| `journal` | autoincrement `id`, `event_type`, `entity_id`, `details_json` (no secrets/paths beyond IDs), `created_at` — local operational audit trail; server `audit_logs` remain authoritative for staff actions |
+
+## Recovery model
+
+Startup order: acquire single-instance mutex → open DB (WAL recovery automatic) → run migrations → load provisioning/snapshot → reconcile outbox (commands executed but unacked are re-acked before any new execution) → resume heartbeat/sync loops with backoff seeded from persisted `consecutive_failures`.
+
+| Failure | Behaviour |
+|---|---|
+| Power loss / kill mid-write | SQLite WAL replays or rolls back the partial transaction; counters re-derive from server on next sync |
+| DB file corrupt/unreadable | Move file to `agent.db.broken-<timestamp>`, start fresh, re-provision from stored DPAPI token (token file is separate: `device-token.dpapi` beside the DB), full re-sync from `/device/me`. Never guess state |
+| Token file missing/corrupt, DB fine | State `needs_provisioning`; heartbeat loop idles; keep snapshot; technician re-provisions |
+| 401 from API (revoked token) | `credential_invalid`: stop retrying hot, backoff to 5 min, error log + journal, UI status via IPC `ping`. Snapshot and assignments retained for diagnosis |
+| Clock changed/skewed | Server `received_at` anchors are authoritative; elapsed-time math uses (server_anchor, monotonic elapsed) pairs, never wall-clock differences alone |
+| Two agents started | Second instance exits immediately (mutex); journal the failed start |
+| Command ack lost (network) | Command re-delivered by server; `pending_commands` shows executed → outbox retries ack only, no re-execution |
+| `/device/me` unreachable at boot | Work from snapshot (status display + Phase 5 allowance), retry sync with backoff; never fabricate assignments |
+
+## Offline behaviour (design; enforcement lands Phase 5)
+
+Principles from the brief, made concrete:
+
+1. An authorised session continues **only within its locally recorded reserved allowance**: allowance end (server time) = `server_started_at + reserved_seconds`, stored in `local_sessions` at start. While offline the Agent estimates elapsed from the monotonic anchor; local estimate is for *stopping*, never for billing truth.
+2. No new customer logins, no new session starts, no wallet credits while offline. The API is the only source of credits and reservations.
+3. Events generated offline (session end observed, game exit, expiry hit) go to `offline_events` with a stable `idempotency_key`; on reconnect they are sent in order and duplicates are absorbed by key + server-side idempotency.
+4. Reconciliation trusts server timestamps: server computes consumed/released; the client submits observed monotonic durations as hints in `result` payloads only.
+5. If the local allowance is exhausted while offline, the Agent stops the game (customer access ends first — invariant §5.2 of `ARCHITECTURE.md`) and queues the session-end event for reconciliation.
+
+Failure cases explicitly designed for: API down at boot; heartbeat 401 mid-session; network loss exactly during ack; agent restart during an active offline session (allowance survives via `local_sessions` + anchor); kiosk killed while game runs (Agent keeps monitoring and enforces expiry); system sleep/hibernate (monotonic clock excludes suspend on Windows — treat wake-up gap as consumed-or-expired conservatively: if uncertain, end the allowance rather than grant free time, and let the server reconcile).
+
+## Session end ordering (invariant for Phase 3/5)
+
+Stop game → confirm process exited → Kiosk locks to login/top-up → API end-session → reserved remainder released by server. Reversing steps 2–4 (releasing before exit) is a correctness bug, not an optimisation.
