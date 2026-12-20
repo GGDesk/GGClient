@@ -1,0 +1,378 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
+
+use serde_json::json;
+#[cfg(unix)]
+use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+#[cfg(unix)]
+use tokio::time::sleep;
+
+#[cfg(unix)]
+use crate::dispatch::MemoryJournal;
+use crate::framing::{decode_frame, encode_frame, FrameError};
+#[cfg(unix)]
+use crate::unix::{verify_peer_uid, UnixIpcClient, UnixSocketServer};
+use crate::{
+    dispatch_request, GetStatusResult, IpcError, IpcHandler, PingResult, Request, MAX_FRAME_BYTES,
+};
+#[cfg(unix)]
+use crate::{IpcTransportError, Response, ShutdownController};
+
+struct FakeHandler {
+    status_calls: AtomicUsize,
+    ping_calls: AtomicUsize,
+    fail_status: bool,
+}
+
+impl FakeHandler {
+    fn new() -> Self {
+        Self {
+            status_calls: AtomicUsize::new(0),
+            ping_calls: AtomicUsize::new(0),
+            fail_status: false,
+        }
+    }
+
+    fn failing_status() -> Self {
+        Self {
+            status_calls: AtomicUsize::new(0),
+            ping_calls: AtomicUsize::new(0),
+            fail_status: true,
+        }
+    }
+}
+
+impl IpcHandler for FakeHandler {
+    fn agent_version(&self) -> String {
+        "0.1.0-test".to_string()
+    }
+
+    fn ping(&self) -> PingResult {
+        self.ping_calls.fetch_add(1, Ordering::SeqCst);
+        PingResult {
+            agent_version: self.agent_version(),
+            pc_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            enrolment: "provisioned".into(),
+            api_reachable: true,
+        }
+    }
+
+    fn get_status(&self) -> Result<GetStatusResult, IpcError> {
+        self.status_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_status {
+            return Err(IpcError::agent_not_ready("provisioning missing"));
+        }
+        Ok(GetStatusResult {
+            pc_id: "11111111-1111-4111-8111-111111111111".into(),
+            tenant_id: "22222222-2222-4222-8222-222222222222".into(),
+            branch_id: "33333333-3333-4333-8333-333333333333".into(),
+            pc_name: "Real-PC-1".into(),
+            pc_status: Some("available".into()),
+            last_heartbeat_server_time: Some("2026-12-20T10:00:00Z".into()),
+            next_heartbeat_in_s: 28,
+            api_reachable: true,
+            games_cached: 2,
+            pending_commands: 0,
+        })
+    }
+}
+
+#[test]
+fn frame_codec_roundtrip_and_64k_cap() {
+    let value = json!({"id":"abc","method":"ping","params":{}});
+    let frame = encode_frame(&value).unwrap();
+    assert_eq!(&frame[..4], &((frame.len() - 4) as u32).to_le_bytes());
+    let len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    assert_eq!(len, frame.len() - 4);
+    let decoded: serde_json::Value = decode_frame(&frame).unwrap();
+    assert_eq!(decoded, value);
+
+    // A JSON string near the cap roundtrips; one over the cap is rejected.
+    let at_cap = "a".repeat(MAX_FRAME_BYTES - 2); // JSON string adds two quotes
+    let ok_frame = encode_frame(&at_cap).unwrap();
+    let decoded: String = decode_frame(&ok_frame).unwrap();
+    assert_eq!(decoded.len(), MAX_FRAME_BYTES - 2);
+
+    let too_big = "a".repeat(MAX_FRAME_BYTES);
+    let err = encode_frame(&too_big).unwrap_err();
+    assert!(matches!(err, FrameError::TooLarge(_)), "got {err:?}");
+
+    // Decoding rejects oversized length prefix, zero length and truncation.
+    let mut oversized = vec![0u8; 4];
+    oversized.copy_from_slice(&(MAX_FRAME_BYTES as u32 + 1).to_le_bytes());
+    assert!(matches!(
+        decode_frame::<serde_json::Value>(&oversized),
+        Err(FrameError::TooLarge(_))
+    ));
+    assert!(matches!(
+        decode_frame::<serde_json::Value>(&[0, 0, 0, 0]),
+        Err(FrameError::Empty)
+    ));
+    assert!(matches!(
+        decode_frame::<serde_json::Value>(&[3, 0, 0, 0, b'{']),
+        Err(FrameError::Io(_))
+    ));
+}
+
+#[test]
+fn dispatch_only_allows_ping_and_get_status_and_validates_params() {
+    let handler = FakeHandler::new();
+    let resp = dispatch_request(
+        &handler,
+        Request {
+            id: "1".into(),
+            method: "ping".into(),
+            params: json!({}),
+        },
+    );
+    assert!(resp.ok);
+    assert_eq!(resp.result.unwrap()["enrolment"], "provisioned");
+
+    let resp = dispatch_request(
+        &handler,
+        Request {
+            id: "2".into(),
+            method: "get_status".into(),
+            params: json!({}),
+        },
+    );
+    assert!(resp.ok);
+    assert_eq!(resp.result.unwrap()["games_cached"], 2);
+
+    for method in [
+        "launch_game",
+        "stop_game",
+        "exec",
+        "staff_unlock",
+        "list_games",
+        "",
+    ] {
+        let resp = dispatch_request(
+            &handler,
+            Request {
+                id: "3".into(),
+                method: method.into(),
+                params: json!({}),
+            },
+        );
+        assert!(!resp.ok);
+        let code = resp.error.as_ref().unwrap().code.clone();
+        if method.is_empty() {
+            // Dispatch itself reports unsupported for any unknown string.
+            assert_eq!(code, "unsupported_method");
+        } else {
+            assert_eq!(code, "unsupported_method", "method {method}");
+        }
+    }
+    // Unsupported methods never invoke status/ping handlers.
+    assert!(handler.status_calls.load(Ordering::SeqCst) <= 1);
+
+    let resp = dispatch_request(
+        &handler,
+        Request {
+            id: "4".into(),
+            method: "launch_game".into(),
+            params: json!({"game_id":"x"}),
+        },
+    );
+    assert_eq!(resp.error.unwrap().code, "unsupported_method");
+
+    let resp = dispatch_request(
+        &handler,
+        Request {
+            id: "5".into(),
+            method: "ping".into(),
+            params: json!({"unexpected": true}),
+        },
+    );
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "invalid_request");
+
+    let failing = FakeHandler::failing_status();
+    let resp = dispatch_request(
+        &failing,
+        Request {
+            id: "6".into(),
+            method: "get_status".into(),
+            params: json!({}),
+        },
+    );
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "agent_not_ready");
+
+    // Malformed raw JSON value produces invalid_request without panicking.
+    let err = crate::dispatch::handle_request_value(&handler, json!({"id":"7","method":123}))
+        .unwrap_err();
+    assert_eq!(err.id, "7");
+    assert_eq!(err.error.unwrap().code, "invalid_request");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_roundtrip_handshake_methods_and_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("agent.sock");
+    let handler = Arc::new(FakeHandler::new());
+    let journal = Arc::new(MemoryJournal::default());
+    let (controller, signal) = ShutdownController::new();
+    let server = UnixSocketServer::new(&socket_path);
+    let server_task = tokio::spawn(server.run(
+        Arc::clone(&handler) as Arc<dyn IpcHandler>,
+        Arc::clone(&journal) as Arc<dyn crate::JournalSink>,
+        signal,
+    ));
+    // Wait for socket to appear.
+    for _ in 0..200 {
+        if socket_path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(socket_path.exists(), "unix socket was not created");
+
+    let client = UnixIpcClient::new(&socket_path);
+    let ping = client.ping().await.expect("ping");
+    assert!(ping.ok);
+    assert_eq!(ping.result.unwrap()["agent_version"], "0.1.0-test");
+
+    let status = client
+        .request("get_status", json!({}), Duration::from_secs(3))
+        .await
+        .expect("status");
+    assert!(status.ok);
+    let result = status.result.unwrap();
+    assert_eq!(result["pc_id"], "11111111-1111-4111-8111-111111111111");
+    assert_eq!(result["games_cached"], 2);
+    assert_eq!(result["next_heartbeat_in_s"], 28);
+
+    let unsupported = client
+        .request(
+            "launch_game",
+            json!({"game_id": "x"}),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("unsupported response");
+    assert!(!unsupported.ok);
+    assert_eq!(unsupported.error.unwrap().code, "unsupported_method");
+    assert_eq!(handler.status_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(handler.ping_calls.load(Ordering::SeqCst), 1);
+
+    // Bad params is an error response, not a disconnect.
+    let bad = client
+        .request("ping", json!({"nope": 1}), Duration::from_secs(3))
+        .await
+        .expect("bad params response");
+    assert!(!bad.ok);
+    assert_eq!(bad.error.unwrap().code, "invalid_request");
+
+    let entries = journal.entries();
+    assert!(entries.iter().any(|(t, _, _)| t == "ipc.session_opened"));
+    assert!(entries.iter().any(|(t, _, d)| t == "ipc.request"
+        && d["ok"] == false
+        && d["code"] == "unsupported_method"));
+
+    controller.shutdown();
+    server_task
+        .await
+        .expect("join")
+        .expect("server clean shutdown");
+    assert!(
+        !socket_path.exists(),
+        "socket should be removed on shutdown"
+    );
+
+    // Peer-UID verification rejects mismatched UIDs.
+    assert!(verify_peer_uid(1000, 1000).is_ok());
+    let err = verify_peer_uid(1000, 0).unwrap_err();
+    assert_eq!(err.code, "unauthorized_client");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reject_mismatched_peer_uid_without_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("private.sock");
+    let handler = Arc::new(FakeHandler::new());
+    let journal = Arc::new(MemoryJournal::default());
+    let (controller, signal) = ShutdownController::new();
+    // Server expects root (0); test process is not root, so the connection is rejected.
+    let server = UnixSocketServer::with_expected_uid(&socket_path, 0);
+    let server_task = tokio::spawn(server.run(
+        Arc::clone(&handler) as Arc<dyn IpcHandler>,
+        Arc::clone(&journal) as Arc<dyn crate::JournalSink>,
+        signal,
+    ));
+    for _ in 0..200 {
+        if socket_path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let client = UnixIpcClient::new(&socket_path);
+    let err = client.ping().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            IpcTransportError::Timeout | IpcTransportError::Io(_) | IpcTransportError::Frame(_)
+        ),
+        "got {err:?}"
+    );
+    assert!(journal
+        .entries()
+        .iter()
+        .any(|(t, _, d)| t == "ipc.peer_rejected" && d["code"] == "unauthorized_client"));
+    controller.shutdown();
+    server_task.await.expect("join").expect("server shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn malformed_request_frame_gets_invalid_request_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("malformed.sock");
+    let handler = Arc::new(FakeHandler::new());
+    let journal = Arc::new(MemoryJournal::default());
+    let (controller, signal) = ShutdownController::new();
+    let server = UnixSocketServer::new(&socket_path);
+    let server_task = tokio::spawn(server.run(
+        Arc::clone(&handler) as Arc<dyn IpcHandler>,
+        Arc::clone(&journal) as Arc<dyn crate::JournalSink>,
+        signal,
+    ));
+    for _ in 0..200 {
+        if socket_path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let mut stream = UnixStream::connect(&socket_path).await.unwrap();
+    // Silence unused-mut warning if the compiler sees only shared writes.
+    let hello = json!({"protocol":1,"client_kind":"kiosk"});
+    let frame = encode_frame(&hello).unwrap();
+    stream.write_all(&frame).await.unwrap();
+    let welcome: serde_json::Value = crate::read_frame(&mut stream).await.unwrap();
+    assert_eq!(welcome["protocol"], 1);
+
+    // Send invalid JSON frame with valid length prefix.
+    let bad = b"not-json";
+    let mut out = Vec::new();
+    out.extend_from_slice(&(bad.len() as u32).to_le_bytes());
+    out.extend_from_slice(bad);
+    stream.write_all(&out).await.unwrap();
+    let resp: Response =
+        tokio::time::timeout(Duration::from_secs(3), crate::read_frame(&mut stream))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "invalid_request");
+
+    controller.shutdown();
+    let _ = server_task.await;
+}

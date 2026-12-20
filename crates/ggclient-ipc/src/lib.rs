@@ -1,0 +1,379 @@
+//! Authenticated local IPC protocol for GGClient Agent.
+//!
+//! Framing is a 4-byte little-endian length prefix followed by UTF-8 JSON,
+//! capped at 64 KiB per frame. Phase 1 exposes only `ping` and `get_status`;
+//! every other method is rejected with `unsupported_method`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub mod dispatch;
+pub mod framing;
+#[cfg(unix)]
+pub mod unix;
+#[cfg(windows)]
+pub mod windows_pipe;
+
+pub use dispatch::{
+    dispatch_request, handle_request_value, IpcHandler, JournalSink, MemoryJournal, MethodKind,
+    NoopJournal,
+};
+pub use framing::{decode_frame, encode_frame, read_frame, write_frame, FrameError};
+
+/// Cooperative cancellation signal shared by loops and servers.
+#[derive(Clone)]
+pub struct ShutdownSignal {
+    rx: watch::Receiver<bool>,
+}
+
+pub struct ShutdownController {
+    tx: watch::Sender<bool>,
+}
+
+impl ShutdownController {
+    pub fn new() -> (Self, ShutdownSignal) {
+        let (tx, rx) = watch::channel(false);
+        (Self { tx }, ShutdownSignal { rx })
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(true);
+    }
+}
+
+impl Default for ShutdownController {
+    fn default() -> Self {
+        Self::new().0
+    }
+}
+
+impl ShutdownSignal {
+    pub fn is_shutdown(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Resolves when shutdown is requested or the controller is dropped.
+    pub async fn cancelled(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        while self.rx.changed().await.is_ok() {
+            if *self.rx.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Request {
+    pub id: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Response {
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<IpcError>,
+}
+
+impl Response {
+    pub fn success(id: impl Into<String>, result: Value) -> Self {
+        Self {
+            id: id.into(),
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn error(id: impl Into<String>, error: IpcError) -> Self {
+        Self {
+            id: id.into(),
+            ok: false,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IpcError {
+    pub code: String,
+    pub message: String,
+}
+
+impl IpcError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new("invalid_request", message)
+    }
+
+    pub fn unauthorized_client(message: impl Into<String>) -> Self {
+        Self::new("unauthorized_client", message)
+    }
+
+    pub fn unsupported_method(method: &str) -> Self {
+        Self::new(
+            "unsupported_method",
+            format!("Method '{method}' is not supported in Phase 1"),
+        )
+    }
+
+    pub fn agent_not_ready(message: impl Into<String>) -> Self {
+        Self::new("agent_not_ready", message)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub protocol: u32,
+    pub client_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Welcome {
+    pub protocol: u32,
+    pub session_id: String,
+    pub agent_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyParams {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PingResult {
+    pub agent_version: String,
+    pub pc_id: Option<String>,
+    pub enrolment: String,
+    pub api_reachable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GetStatusResult {
+    pub pc_id: String,
+    pub tenant_id: String,
+    pub branch_id: String,
+    pub pc_name: String,
+    pub pc_status: Option<String>,
+    pub last_heartbeat_server_time: Option<String>,
+    pub next_heartbeat_in_s: u64,
+    pub api_reachable: bool,
+    pub games_cached: i64,
+    pub pending_commands: i64,
+}
+
+#[derive(Debug, Error)]
+pub enum IpcTransportError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("frame error: {0}")]
+    Frame(#[from] FrameError),
+    #[error("request timed out")]
+    Timeout,
+    #[error("ipc protocol error ({code}): {message}")]
+    Protocol { code: String, message: String },
+    #[error("config error: {0}")]
+    Config(String),
+}
+
+/// Performs the server-side handshake: reads `hello` and writes `welcome`.
+pub async fn server_handshake<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    agent_version: &str,
+) -> Result<String, IpcTransportError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let hello: Hello = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, read_frame(reader))
+        .await
+        .map_err(|_| IpcTransportError::Timeout)?
+        .map_err(IpcTransportError::from)?;
+    if hello.protocol != PROTOCOL_VERSION || hello.client_kind != "kiosk" {
+        let err = IpcError::unauthorized_client("Unsupported protocol or client kind");
+        let _ = write_frame(writer, &Response::error("hello", err)).await;
+        return Err(IpcTransportError::Protocol {
+            code: "unauthorized_client".into(),
+            message: "Unsupported protocol or client kind".into(),
+        });
+    }
+    let session_id = Uuid::new_v4().to_string();
+    let welcome = Welcome {
+        protocol: PROTOCOL_VERSION,
+        session_id: session_id.clone(),
+        agent_version: agent_version.to_string(),
+    };
+    write_frame(writer, &welcome).await?;
+    Ok(session_id)
+}
+
+/// Performs the client-side handshake: sends `hello` and validates `welcome`.
+pub async fn client_handshake<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<Welcome, IpcTransportError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let hello = Hello {
+        protocol: PROTOCOL_VERSION,
+        client_kind: "kiosk".to_string(),
+    };
+    write_frame(writer, &hello).await?;
+    let welcome: Welcome = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, read_frame(reader))
+        .await
+        .map_err(|_| IpcTransportError::Timeout)?
+        .map_err(IpcTransportError::from)?;
+    if welcome.protocol != PROTOCOL_VERSION {
+        return Err(IpcTransportError::Protocol {
+            code: "unauthorized_client".into(),
+            message: format!("Unsupported welcome protocol {}", welcome.protocol),
+        });
+    }
+    Ok(welcome)
+}
+
+/// Sends one request over an already-handshaken connection and awaits its response.
+pub async fn client_roundtrip<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Response, IpcTransportError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let req = Request {
+        id: Uuid::new_v4().to_string(),
+        method: method.to_string(),
+        params,
+    };
+    write_frame(writer, &req).await?;
+    let resp: Response = tokio::time::timeout(timeout, read_frame(reader))
+        .await
+        .map_err(|_| IpcTransportError::Timeout)?
+        .map_err(IpcTransportError::from)?;
+    if resp.id != req.id {
+        return Err(IpcTransportError::Protocol {
+            code: "invalid_request".into(),
+            message: "response id does not match request id".into(),
+        });
+    }
+    Ok(resp)
+}
+
+/// Shared connection session loop used by Unix socket and Windows pipe servers.
+pub async fn serve_session<R, W>(
+    mut reader: R,
+    mut writer: W,
+    handler: Arc<dyn IpcHandler>,
+    journal: Arc<dyn JournalSink>,
+) -> Result<(), IpcTransportError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let agent_version = handler.agent_version();
+    let session_id = match server_handshake(&mut reader, &mut writer, &agent_version).await {
+        Ok(id) => id,
+        Err(err) => {
+            journal.record(
+                "ipc.session_rejected",
+                None,
+                &serde_json::json!({"reason": err.to_string()}),
+            );
+            return Err(err);
+        }
+    };
+    journal.record(
+        "ipc.session_opened",
+        Some(&session_id),
+        &serde_json::json!({"protocol": PROTOCOL_VERSION}),
+    );
+    let outcome = session_request_loop(&mut reader, &mut writer, &handler, &journal).await;
+    journal.record(
+        "ipc.session_closed",
+        Some(&session_id),
+        &serde_json::json!({"ok": outcome.is_ok()}),
+    );
+    outcome
+}
+
+async fn session_request_loop<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    handler: &Arc<dyn IpcHandler>,
+    journal: &Arc<dyn JournalSink>,
+) -> Result<(), IpcTransportError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let read_result =
+            tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, read_frame::<_, Value>(reader)).await;
+        let value = match read_result {
+            Err(_) => {
+                let resp = Response::error("", IpcError::invalid_request("request timed out"));
+                let _ = write_frame(writer, &resp).await;
+                return Err(IpcTransportError::Timeout);
+            }
+            Ok(Err(FrameError::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Ok(Err(err)) => {
+                let resp = Response::error("", IpcError::invalid_request(err.to_string()));
+                let _ = write_frame(writer, &resp).await;
+                return Err(IpcTransportError::Frame(err));
+            }
+            Ok(Ok(value)) => value,
+        };
+        let resp = match handle_request_value(handler.as_ref(), value) {
+            Ok(resp) => resp,
+            Err(resp) => resp,
+        };
+        let ok = resp.ok;
+        let code = resp.error.as_ref().map(|e| e.code.clone());
+        let id = resp.id.clone();
+        journal.record(
+            "ipc.request",
+            Some(&id),
+            &serde_json::json!({"ok": ok, "code": code}),
+        );
+        write_frame(writer, &resp).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests;

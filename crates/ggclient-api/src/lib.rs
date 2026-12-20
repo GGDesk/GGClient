@@ -1,0 +1,850 @@
+//! Typed client for the GGDesk device API (`/api/v1/device/*`).
+//!
+//! The device token is sent only in the `X-Device-Token` header, is never
+//! included in error messages or `Debug` output, and is never persisted here.
+
+use std::fmt;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use url::Url;
+use uuid::Uuid;
+
+pub const DEVICE_TOKEN_HEADER: &str = "X-Device-Token";
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeartbeatRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_info: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeartbeatResponse {
+    pub pc_id: Uuid,
+    pub status: String,
+    pub received_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSession {
+    pub session_id: Uuid,
+    pub customer_id: Uuid,
+    pub customer_name: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameAssignment {
+    pub pc_id: Uuid,
+    pub game_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+    #[serde(default)]
+    pub launch_args: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub is_installed: bool,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PcSnapshot {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub branch_id: Uuid,
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub is_simulated: bool,
+    #[serde(default)]
+    pub enrolled: bool,
+    #[serde(default)]
+    pub hardware_info: Value,
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    #[serde(default)]
+    pub last_heartbeat_at: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub maintenance_mode: bool,
+    #[serde(default)]
+    pub active_session: Option<ActiveSession>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub games: Vec<GameAssignment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceCommand {
+    pub id: Uuid,
+    pub pc_id: Uuid,
+    pub command_type: String,
+    #[serde(default)]
+    pub payload: Value,
+    pub status: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub sent_at: Option<String>,
+    #[serde(default)]
+    pub acknowledged_at: Option<String>,
+    #[serde(default)]
+    pub result: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceMeResponse {
+    pub pc: PcSnapshot,
+    #[serde(default)]
+    pub pending_commands: Vec<DeviceCommand>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AckRequest {
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ErrorEnvelope {
+    pub error: ErrorBody,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ErrorBody {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+/// Typed API failure mapped from the `{error:{code,message}}` envelope.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    #[error("unauthorized ({code}): {message}")]
+    Unauthorized { code: String, message: String },
+    #[error("not found ({code}): {message}")]
+    NotFound { code: String, message: String },
+    #[error("rate limited ({code}): {message}")]
+    RateLimited {
+        code: String,
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    #[error("server error ({status} {code}): {message}")]
+    Server {
+        status: u16,
+        code: String,
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    #[error("validation error ({status} {code}): {message}")]
+    Validation {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("network error: {message}")]
+    Network { message: String },
+    #[error("invalid response: {message}")]
+    InvalidResponse { message: String },
+    #[error("invalid configuration: {message}")]
+    Config { message: String },
+}
+
+impl ApiError {
+    pub fn code(&self) -> &str {
+        match self {
+            ApiError::Unauthorized { code, .. }
+            | ApiError::NotFound { code, .. }
+            | ApiError::RateLimited { code, .. }
+            | ApiError::Server { code, .. }
+            | ApiError::Validation { code, .. } => code,
+            ApiError::Network { .. } => "network",
+            ApiError::InvalidResponse { .. } => "invalid_response",
+            ApiError::Config { .. } => "config",
+        }
+    }
+
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            ApiError::RateLimited { retry_after, .. } | ApiError::Server { retry_after, .. } => {
+                *retry_after
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, ApiError::Unauthorized { .. })
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, ApiError::NotFound { .. })
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, ApiError::RateLimited { .. })
+    }
+}
+
+/// Parses a `Retry-After` header value (delta seconds or HTTP date).
+pub fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let v = value.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = v.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(v) {
+        let dt = dt.with_timezone(&Utc);
+        let delta = dt.signed_duration_since(now);
+        if delta.num_seconds() <= 0 {
+            return Some(Duration::ZERO);
+        }
+        return delta.to_std().ok();
+    }
+    None
+}
+
+fn header_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_retry_after(v, Utc::now()))
+}
+
+fn parse_error_body(bytes: &[u8], fallback: &str) -> ErrorBody {
+    serde_json::from_slice::<ErrorEnvelope>(bytes)
+        .map(|e| e.error)
+        .unwrap_or_else(|_| ErrorBody {
+            code: "unknown_error".to_string(),
+            message: fallback.to_string(),
+            details: None,
+        })
+}
+
+fn map_error_response(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> ApiError {
+    let parsed = parse_error_body(body, status.canonical_reason().unwrap_or("request failed"));
+    let code = if parsed.code.is_empty() {
+        "unknown_error".to_string()
+    } else {
+        parsed.code
+    };
+    let message = if parsed.message.is_empty() {
+        status.to_string()
+    } else {
+        parsed.message
+    };
+    let retry_after = header_retry_after(headers);
+    match status.as_u16() {
+        401 => ApiError::Unauthorized { code, message },
+        404 => ApiError::NotFound { code, message },
+        429 => ApiError::RateLimited {
+            code,
+            message,
+            retry_after,
+        },
+        400 | 409 | 422 => ApiError::Validation {
+            status: status.as_u16(),
+            code,
+            message,
+        },
+        500..=599 => ApiError::Server {
+            status: status.as_u16(),
+            code,
+            message,
+            retry_after,
+        },
+        other => ApiError::Server {
+            status: other,
+            code,
+            message,
+            retry_after,
+        },
+    }
+}
+
+/// Device API surface used by the agent core and by test fakes.
+#[async_trait]
+pub trait DeviceApi: Send + Sync {
+    async fn heartbeat(&self, request: HeartbeatRequest) -> Result<HeartbeatResponse, ApiError>;
+    async fn me(&self) -> Result<DeviceMeResponse, ApiError>;
+    async fn ack_command(
+        &self,
+        command_id: Uuid,
+        request: AckRequest,
+    ) -> Result<DeviceCommand, ApiError>;
+}
+
+/// HTTP implementation backed by `reqwest` with rustls.
+pub struct HttpDeviceApi {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+impl fmt::Debug for HttpDeviceApi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpDeviceApi")
+            .field("base_url", &self.base_url)
+            .field("token_header", &"<redacted>")
+            .finish()
+    }
+}
+
+impl HttpDeviceApi {
+    /// Creates a client. `base_url` may be either `http://host:port` or include
+    /// the `/api/v1` suffix.
+    pub fn new(base_url: &str, token: &str) -> Result<Self, ApiError> {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        let parsed = Url::parse(trimmed).map_err(|e| ApiError::Config {
+            message: format!("invalid API base URL: {e}"),
+        })?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(ApiError::Config {
+                message: "API base URL must use http or https".to_string(),
+            });
+        }
+        if parsed.host_str().is_none() {
+            return Err(ApiError::Config {
+                message: "API base URL must include a host".to_string(),
+            });
+        }
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(ApiError::Config {
+                message: "device token must not be empty".to_string(),
+            });
+        }
+        let mut token_header = HeaderValue::from_str(token).map_err(|_| ApiError::Config {
+            message: "device token contains invalid characters".to_string(),
+        })?;
+        token_header.set_sensitive(true);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(DEVICE_TOKEN_HEADER, token_header);
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .timeout(DEFAULT_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .user_agent(format!("ggclient-agent/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| ApiError::Network {
+                message: e.to_string(),
+            })?;
+
+        Ok(Self {
+            client,
+            base_url: trimmed.to_string(),
+        })
+    }
+
+    fn device_url(&self, suffix: &str) -> String {
+        if self.base_url.ends_with("/api/v1") {
+            format!("{}/device/{}", self.base_url, suffix)
+        } else {
+            format!("{}/api/v1/device/{}", self.base_url, suffix)
+        }
+    }
+
+    async fn send_json<B: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        body: Option<&B>,
+    ) -> Result<R, ApiError> {
+        let mut req = self
+            .client
+            .request(method, &url)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(body) = body {
+            let encoded = serde_json::to_vec(body).map_err(|e| ApiError::InvalidResponse {
+                message: e.to_string(),
+            })?;
+            req = req.body(encoded);
+        }
+        let resp = req.send().await.map_err(|e| ApiError::Network {
+            message: strip_url(&e.to_string()),
+        })?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.bytes().await.map_err(|e| ApiError::Network {
+            message: strip_url(&e.to_string()),
+        })?;
+        if !status.is_success() {
+            return Err(map_error_response(status, &headers, &bytes));
+        }
+        serde_json::from_slice::<R>(&bytes).map_err(|e| ApiError::InvalidResponse {
+            message: e.to_string(),
+        })
+    }
+}
+
+fn strip_url(message: &str) -> String {
+    // Avoid echoing the token or full URL in logs/errors; reqwest errors contain only the URL.
+    message.replace('\n', " ").chars().take(240).collect()
+}
+
+#[async_trait]
+impl DeviceApi for HttpDeviceApi {
+    async fn heartbeat(&self, request: HeartbeatRequest) -> Result<HeartbeatResponse, ApiError> {
+        self.send_json(
+            reqwest::Method::POST,
+            self.device_url("heartbeat"),
+            Some(&request),
+        )
+        .await
+    }
+
+    async fn me(&self) -> Result<DeviceMeResponse, ApiError> {
+        self.send_json::<Value, DeviceMeResponse>(reqwest::Method::GET, self.device_url("me"), None)
+            .await
+    }
+
+    async fn ack_command(
+        &self,
+        command_id: Uuid,
+        request: AckRequest,
+    ) -> Result<DeviceCommand, ApiError> {
+        self.send_json(
+            reqwest::Method::POST,
+            self.device_url(&format!("commands/{command_id}/ack")),
+            Some(&request),
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use super::*;
+
+    struct CapturedRequest {
+        method: String,
+        path: String,
+        token: Option<String>,
+        body: String,
+    }
+
+    type Responder =
+        Box<dyn Fn(CapturedRequest) -> (u16, Vec<(String, String)>, String) + Send + Sync>;
+
+    struct StubServer {
+        addr: String,
+        captured: Arc<Mutex<Vec<CapturedRequest>>>,
+        stopping: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl StubServer {
+        fn start(responder: Responder) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+            let addr = listener.local_addr().unwrap().to_string();
+            let captured: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+            let captured_thread = Arc::clone(&captured);
+            let stopping = Arc::new(AtomicBool::new(false));
+            let stopping_thread = Arc::clone(&stopping);
+            let handle = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stopping_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    if let Some(req) = read_http_request(&mut stream) {
+                        captured_thread.lock().unwrap().push(CapturedRequest {
+                            method: req.0.clone(),
+                            path: req.1.clone(),
+                            token: req.2.clone(),
+                            body: req.3.clone(),
+                        });
+                        let (status, headers, body) = responder(CapturedRequest {
+                            method: req.0,
+                            path: req.1,
+                            token: req.2,
+                            body: req.3,
+                        });
+                        let reason = match status {
+                            200 => "OK",
+                            401 => "Unauthorized",
+                            404 => "Not Found",
+                            422 => "Unprocessable Entity",
+                            429 => "Too Many Requests",
+                            500 => "Internal Server Error",
+                            _ => "Status",
+                        };
+                        let mut out = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            body.len()
+                        );
+                        for (k, v) in headers {
+                            out.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        out.push_str("\r\n");
+                        out.push_str(&body);
+                        let _ = stream.write_all(out.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            Self {
+                addr,
+                captured,
+                stopping,
+                handle: Some(handle),
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    impl Drop for StubServer {
+        fn drop(&mut self) {
+            // Mark the server as stopping and wake a blocked accept() so the
+            // background thread exits promptly.
+            self.stopping.store(true, Ordering::SeqCst);
+            if let Ok(wake) = TcpStream::connect(&self.addr) {
+                let _ = wake.shutdown(std::net::Shutdown::Both);
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn read_http_request(
+        stream: &mut TcpStream,
+    ) -> Option<(String, String, Option<String>, String)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end;
+        loop {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+            if buf.len() > 64 * 1024 {
+                return None;
+            }
+        }
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = headers.lines();
+        let request_line = lines.next()?;
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let mut token = None;
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim().to_ascii_lowercase();
+                let v = v.trim();
+                if k == "x-device-token" {
+                    token = Some(v.to_string());
+                } else if k == "content-length" {
+                    content_length = v.parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body =
+            String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + content_length)])
+                .to_string();
+        Some((method, path, token, body))
+    }
+
+    fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    fn api_with(responder: Responder) -> (StubServer, HttpDeviceApi) {
+        let server = StubServer::start(responder);
+        let api = HttpDeviceApi::new(&server.base_url(), "ggdev_secret_token").expect("api");
+        (server, api)
+    }
+
+    const PC_JSON: &str = r#"{
+        "id":"11111111-1111-4111-8111-111111111111",
+        "tenant_id":"22222222-2222-4222-8222-222222222222",
+        "branch_id":"33333333-3333-4333-8333-333333333333",
+        "name":"Real-PC-1","status":"available","is_simulated":false,"enrolled":true,
+        "hardware_info":{"cpu":"Ryzen"},"agent_version":"0.1.0","last_heartbeat_at":"2026-12-20T10:00:00Z",
+        "enabled":true,"maintenance_mode":false,"active_session":null,
+        "created_at":"2026-12-20T09:00:00Z","updated_at":"2026-12-20T10:00:00Z",
+        "games":[{"pc_id":"11111111-1111-4111-8111-111111111111","game_id":"44444444-4444-4444-8444-444444444444",
+          "name":"Counter Strike","artwork_url":"/uploads/games/a.png","description":null,"enabled":true,
+          "exe_path":"C:\\Games\\cs.exe","launch_args":"-console","working_dir":"C:\\Games","is_installed":true,
+          "updated_at":"2026-12-20T09:00:00Z"}]
+    }"#;
+
+    #[tokio::test]
+    async fn heartbeat_sends_device_header_and_parses_response() {
+        let (server, api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                r#"{"pc_id":"11111111-1111-4111-8111-111111111111","status":"available","received_at":"2026-12-20T10:00:00Z"}"#.to_string(),
+            )
+        }));
+        let resp = api
+            .heartbeat(HeartbeatRequest {
+                agent_version: Some("0.1.0".to_string()),
+                hardware_info: Some(serde_json::json!({"cpu":"Ryzen"})),
+            })
+            .await
+            .expect("heartbeat");
+        assert_eq!(resp.status, "available");
+        assert_eq!(
+            resp.pc_id.to_string(),
+            "11111111-1111-4111-8111-111111111111"
+        );
+        let captured = server.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].path, "/api/v1/device/heartbeat");
+        assert_eq!(captured[0].token.as_deref(), Some("ggdev_secret_token"));
+        let body: Value = serde_json::from_str(&captured[0].body).unwrap();
+        assert_eq!(body["agent_version"], "0.1.0");
+    }
+
+    #[tokio::test]
+    async fn me_parses_pc_games_and_commands_and_handles_api_v1_base() {
+        let (server, _api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                format!(
+                    r#"{{"pc":{PC_JSON},"pending_commands":[{{"id":"55555555-5555-4555-8555-555555555555","pc_id":"11111111-1111-4111-8111-111111111111","command_type":"sync_games","payload":{{}},"status":"pending","created_at":"2026-12-20T10:00:00Z","sent_at":null,"acknowledged_at":null,"result":null}}]}}"#
+                ),
+            )
+        }));
+        let api = HttpDeviceApi::new(
+            &format!("{}/api/v1/", server.base_url()),
+            "ggdev_secret_token",
+        )
+        .unwrap();
+        let me = api.me().await.expect("me");
+        assert_eq!(me.pc.name, "Real-PC-1");
+        assert_eq!(me.pc.games.len(), 1);
+        assert_eq!(me.pc.games[0].name, "Counter Strike");
+        assert_eq!(me.pc.games[0].working_dir.as_deref(), Some("C:\\Games"));
+        assert_eq!(me.pending_commands.len(), 1);
+        assert_eq!(me.pending_commands[0].command_type, "sync_games");
+        assert_eq!(server.captured.lock().unwrap()[0].path, "/api/v1/device/me");
+        assert_eq!(server.captured.lock().unwrap()[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn ack_posts_success_and_result() {
+        let (server, api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                r#"{"id":"55555555-5555-4555-8555-555555555555","pc_id":"11111111-1111-4111-8111-111111111111","command_type":"sync_games","payload":{},"status":"acknowledged","created_at":"2026-12-20T10:00:00Z","sent_at":null,"acknowledged_at":"2026-12-20T10:01:00Z","result":{"count":1}}"#.to_string(),
+            )
+        }));
+        let id = Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap();
+        let cmd = api
+            .ack_command(
+                id,
+                AckRequest {
+                    success: true,
+                    result: Some(serde_json::json!({"count":1})),
+                },
+            )
+            .await
+            .expect("ack");
+        assert_eq!(cmd.status, "acknowledged");
+        assert_eq!(cmd.result.unwrap()["count"], 1);
+        let captured = server.captured.lock().unwrap();
+        assert_eq!(
+            captured[0].path,
+            format!("/api/v1/device/commands/{id}/ack")
+        );
+        let body: Value = serde_json::from_str(&captured[0].body).unwrap();
+        assert_eq!(body["success"], true);
+        assert_eq!(body["result"]["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn maps_401_404_422_429_500_and_retry_after() {
+        // 401 Unauthorized
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                401,
+                vec![],
+                r#"{"error":{"code":"unauthorized","message":"Invalid device token"}}"#.to_string(),
+            )
+        }));
+        let err = api.me().await.unwrap_err();
+        assert!(matches!(err, ApiError::Unauthorized { ref code, .. } if code == "unauthorized"));
+
+        // 404 NotFound
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                404,
+                vec![],
+                r#"{"error":{"code":"command_not_found","message":"Command not found"}}"#
+                    .to_string(),
+            )
+        }));
+        let err = api.me().await.unwrap_err();
+        assert!(matches!(err, ApiError::NotFound { ref code, .. } if code == "command_not_found"));
+
+        // 422 Validation
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                422,
+                vec![],
+                r#"{"error":{"code":"validation_error","message":"Bad payload"}}"#.to_string(),
+            )
+        }));
+        let err = api.me().await.unwrap_err();
+        assert!(
+            matches!(err, ApiError::Validation { status: 422, ref code, .. } if code == "validation_error")
+        );
+
+        // 429 RateLimited with Retry-After seconds
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                429,
+                vec![("Retry-After".to_string(), "7".to_string())],
+                r#"{"error":{"code":"rate_limited","message":"Slow down"}}"#.to_string(),
+            )
+        }));
+        let err = api.me().await.unwrap_err();
+        match err {
+            ApiError::RateLimited {
+                code, retry_after, ..
+            } => {
+                assert_eq!(code, "rate_limited");
+                assert_eq!(retry_after, Some(Duration::from_secs(7)));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // 500 Server with Retry-After HTTP date
+        let future = Utc::now() + chrono::Duration::seconds(30);
+        let http_date = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let date_clone = http_date.clone();
+        let (_s, api) = api_with(Box::new(move |_| {
+            (
+                500,
+                vec![("Retry-After".to_string(), date_clone.clone())],
+                r#"{"error":{"code":"internal_error","message":"Oops"}}"#.to_string(),
+            )
+        }));
+        let err = api.me().await.unwrap_err();
+        match err {
+            ApiError::Server {
+                status,
+                code,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(status, 500);
+                assert_eq!(code, "internal_error");
+                let ra = retry_after.expect("retry-after parsed");
+                assert!(
+                    ra.as_secs() <= 30 && ra.as_secs() >= 25,
+                    "unexpected retry after {ra:?}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn maps_network_and_malformed_response_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let api = HttpDeviceApi::new(&format!("http://{addr}"), "ggdev_secret_token").unwrap();
+        let err = api.me().await.unwrap_err();
+        assert!(matches!(err, ApiError::Network { .. }), "got {err:?}");
+
+        let (_s, api) = api_with(Box::new(|_| (200, vec![], "not json".to_string())));
+        let err = api.me().await.unwrap_err();
+        assert!(
+            matches!(err, ApiError::InvalidResponse { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn retry_after_parser_and_debug_redaction() {
+        let now = DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_retry_after("12", now), Some(Duration::from_secs(12)));
+        assert_eq!(parse_retry_after("bogus", now), None);
+        let date = DateTime::parse_from_rfc2822("Sun, 20 Dec 2026 10:00:30 GMT")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            parse_retry_after("Sun, 20 Dec 2026 10:00:30 GMT", now),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 20 Dec 2026 09:59:30 GMT", now),
+            Some(Duration::ZERO)
+        );
+        let _ = date;
+
+        let api = HttpDeviceApi::new("http://127.0.0.1:9", "ggdev_top_secret").unwrap();
+        let debug = format!("{api:?}");
+        assert!(!debug.contains("ggdev_top_secret"));
+        assert!(debug.contains("redacted"));
+        assert!(HttpDeviceApi::new("ftp://example.com", "x").is_err());
+        assert!(HttpDeviceApi::new("http://example.com", "").is_err());
+    }
+}

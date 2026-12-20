@@ -1,0 +1,28 @@
+[package]
+name = "ggclient-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ggclient-agent"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+ggclient-agent-core = { path = "../../crates/ggclient-agent-core" }
+ggclient-agent-storage = { path = "../../crates/ggclient-agent-storage" }
+ggclient-api = { path = "../../crates/ggclient-api" }
+ggclient-ipc = { path = "../../crates/ggclient-ipc" }
+ggclient-platform-windows = { path = "../../crates/ggclient-platform-windows" }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+# Linux dev hosts get the gated 0600 dev secret fallback only; Windows uses DPAPI.
+[target.'cfg(not(windows))'.dependencies]
+ggclient-agent-storage = { path = "../../crates/ggclient-agent-storage", features = ["dev-secret-file"] }

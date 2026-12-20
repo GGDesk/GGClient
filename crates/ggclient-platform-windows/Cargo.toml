@@ -1,0 +1,28 @@
+[package]
+name = "ggclient-platform-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gethostname = "0.5"
+ggclient-agent-storage = { path = "../ggclient-agent-storage" }
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ggclient-agent-core = { path = "../ggclient-agent-core" }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+] }
+windows-service = "0.7"
+tokio.workspace = true
