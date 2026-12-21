@@ -8,7 +8,7 @@ the cached `list_games` snapshot). The auto-update follow-up adds portable
 update checking/staging/swap core, an isolated agent update loop, Windows
 service restart orchestration and a tagged GitHub release workflow. The Phase 4
 and Phase 5 backend adds audited staff maintenance (API authorization, kiosk
-IPC `staff_unlock`/`staff_lock`/`get_lockdown_status`) and Windows kiosk
+IPC `staff_unlock`/`superadmin_unlock`/`staff_lock`/`get_lockdown_status`) and Windows kiosk
 lockdown (Assigned Access Shell Launcher, Keyboard Filter, Winlogon autologon,
 WTS logoff, relock reboot, admin-only IPC channel and `lockdown` CLI). The
 customer-facing kiosk app lives in `apps/ggclient-kiosk/` (its own Tauri 2 +
@@ -412,7 +412,10 @@ CLI remains supported and writes the same provisioning + workspace cache.
    locally configured template games. When none are configured the kiosk shows
    “No games configured yet, ask staff to add a game path in setup”.
 5. **Kiosk UI.** The login screen is just the sign-in form on a plain dark
-   background with a subtle Staff pill (maintenance reachable from sign-in).
+   background with a small muted **Super admin login** link under Sign in
+   (password-only dialog using the GGDesk Panel super admin password, never
+   configured locally) and a subtle Staff pill (maintenance reachable from
+   sign-in).
    The home top bar shows the café name as plain words (no logo tile/image,
    truncated gracefully) from agent `workspace_name`; the library comes only
    from `list_games`. Red is reserved for genuine errors.
@@ -491,6 +494,22 @@ maintenance state/expiry, last apply/error and platform — never passwords.
    background worker sets `AutoAdminLogon=0`, logs off kiosk sessions, marks
    the state `active`, journals `maintenance.started` and reports
    `maintenance_event started` to the API.
+
+   The kiosk login screen also offers a small muted **Super admin login**
+   link. It opens a password-only dialog that sends kiosk IPC
+   `superadmin_unlock {password}`; the Agent calls
+   `POST /api/v1/device/superadmin-unlock` with the configured
+   `maintenance_duration_s`. The single super admin password is set and
+   updated in GGDesk Panel — nothing super-admin-related is configured or
+   stored locally. The API audits `device.superadmin_unlock` or
+   `device.superadmin_unlock.denied`, rate-limits attempts, and returns a
+   `StaffUnlockResponse` with `staff_name: "Super admin"` (`staff_user_id` may
+   be `null` when the tenant has no active owner). Wrong passwords map to
+   `401 invalid_credentials` → `invalid_credentials` with
+   `Incorrect super admin password.`. On success the Agent runs the same
+   maintenance state transition and overlay flow as `staff_unlock`, with the
+   overlay showing **Super admin**; the password is never logged, journaled,
+   stored or echoed.
 3. Staff sign in with an existing Windows account, perform maintenance, then
    call `staff_lock` from the kiosk or run `ggclient-agent lockdown
    end-maintenance` from an elevated shell. The window also expires on its own.
@@ -501,8 +520,13 @@ maintenance state/expiry, last apply/error and platform — never passwords.
    interrupted `relocking` marker before rebooting, so it cannot boot-loop.
 
 `staff_lock` / `end_maintenance` while maintenance is idle returns
-`no_active_maintenance`; `staff_unlock` requires installed lockdown and idle
-maintenance (`lockdown_not_installed` / `maintenance_active` otherwise).
+`no_active_maintenance`; `staff_unlock` and `superadmin_unlock` require
+installed lockdown and idle maintenance (`lockdown_not_installed` /
+`maintenance_active` otherwise). `superadmin_unlock` is kiosk-channel only
+(admin requests return `unsupported_method`), takes an object with only
+`{password}` (1–256 chars, no control chars, accepted by the preview mock with
+any non-empty password), and never appears in journal entries, persisted
+state, errors or `Debug` output.
 `get_lockdown_status` returns only `lockdown_state`, `maintenance_state`,
 `maintenance_expires_at`, `kiosk_user`; admin methods are rejected on the kiosk
 channel and kiosk methods on the admin channel.
@@ -793,7 +817,8 @@ and the next cycle retries from persisted state.
 - Kiosk channel: `ping`, `get_status`, `list_games` (only games with an added
   effective path), `launch_game`, `get_setup_state`, `get_setup_games`,
   `setup_connect_workspace`, `setup_set_game_path`, `setup_complete`,
-  `staff_unlock`, `staff_lock`, `get_lockdown_status`. All five `setup_*` /
+  `staff_unlock`, `superadmin_unlock`, `staff_lock`, `get_lockdown_status`.
+  All five `setup_*` /
   `get_setup_*` methods are kiosk-only.
 - Admin channel: `ping`, `lockdown_status`, `lockdown_apply`, `lockdown_remove`,
   `end_maintenance`. Admin methods on the kiosk channel and kiosk-only methods
@@ -902,8 +927,8 @@ and the next cycle retries from persisted state.
 - **Lockdown limitations:** Safe Mode/recovery/offline physical access is not
   blocked; local administrators are trusted (can undo lockdown, read/reset the
   LSA secret or disable the service); staff maintenance needs existing real
-  Windows credentials at the sign-in screen; staff unlock requires a reachable
-  API (no offline unlock); apply/remove/relock can require reboots; first
+  Windows credentials at the sign-in screen; staff and super admin unlocks
+  require a reachable API (no offline unlock); apply/remove/relock can require reboots; first
   Keyboard Filter enable may require one reboot before WEKF rules apply; the
   kiosk UI for staff dialogs/status is separate work in `apps/ggclient-kiosk`.
 - **No host-side game monitoring/stop, Tauri updater kiosk flow, offline
@@ -981,15 +1006,16 @@ not verified until a Windows run/CI confirms it:
 
 ## Verification performed on Linux (Phase 1 + ACL + auto-update follow-up)
 
-**Current first-run setup / café branding / filtered library verification (2026-12-21):**
+**Current first-run setup / café branding / filtered library / super admin login / Windows CI fix verification (2026-12-21):**
 
 - `cargo fmt --all -- --check` — clean.
-- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
-- `cargo test --workspace` — all suites green (8 + 63 + 13 + 12 + 9 + 22 + 13 = 140 tests including storage v3 migration/effective merge/path-preserving sync, API `workspace`/`report_game_installation`, IPC setup kiosk-only allowlist + strict validation + redaction, and agent-core setup integration: workspace connect validation/mismatch rejection, default templates when panel empty, path validation with injected path checker, `list_games` filtering, `setup_complete` gating, café name in `get_status`, sync preserving local paths).
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean; `cargo clippy -p ggclient-platform-windows --target x86_64-pc-windows-gnu -- -D warnings` — clean (covers the Windows-only `lockdown_windows.rs` redundant-slicing / redundant-closure fixes; no other `cfg(windows)` file in the workspace matched those patterns).
+- `cargo test --workspace` — all suites green (8 + 66 + 13 + 14 + 10 + 22 + 13 = 146 tests), including API `superadmin_unlock` request/redaction/error-mapping/`staff_user_id: null`, IPC `superadmin_unlock` kiosk-only allowlist + strict validation + redaction, and agent-core super admin unlock success/wrong-password/API-error-categories/provisioning tests asserting the password never reaches journals, persisted state, disk or errors.
+- `cargo test -p ggclient-updater` — 13 passed, including `swap_exe_success_and_rollback_on_rename_failure` which now injects the failing second rename on every platform via the internal `swap_exe_with_rename` helper (public `swap_exe` signature unchanged).
 - `cargo check --workspace --target x86_64-pc-windows-gnu` — passed (Windows-only compile check, not Windows-tested).
-- Kiosk `pnpm typecheck && pnpm lint && pnpm build` — passed (48 modules).
-- Tauri `cargo check --manifest-path apps/ggclient-kiosk/src-tauri/Cargo.toml` and `cargo test --manifest-path apps/ggclient-kiosk/src-tauri/Cargo.toml --lib` — passed, 12/12 tests (staff + setup validation, error sanitizing, kiosk-safe setup response normalization).
-- Headless Chromium preview against `dist/` on `127.0.0.1:4174` (server stopped, port closed): 59/59 checks passed at 1270×715 and 960×600 with no page overflow and no console errors; `?preview=setup` full wizard flow (empty/invalid/valid connect, six default templates, inline path errors, path added, Finish gating, transition to login with Staff pill), `?preview=home` unchanged seeded home with plain-text café name `Neon Arcade`, default `/` minimal login with subtle Staff pill opening the maintenance dialog and sign-in reaching home. See `apps/ggclient-kiosk/README.md` for details.
+- Kiosk `pnpm typecheck && pnpm lint && pnpm build` — passed (49 modules).
+- Tauri `cargo check --manifest-path apps/ggclient-kiosk/src-tauri/Cargo.toml` and `cargo test --manifest-path apps/ggclient-kiosk/src-tauri/Cargo.toml --lib` — passed, 14/14 tests (including `superadmin_unlock` password validation/strict params and error sanitizing).
+- Headless Chromium preview against `dist/` on `127.0.0.1:4174` (server stopped, port closed): the earlier 59/59 checks plus 90/90 new checks at 1270×715 and 960×600 with no page overflow and no console errors; `?preview=setup` full wizard flow then `Super admin login` dialog → maintenance overlay (`Authorized for Super admin`, 15:00), `?preview=home` seeded artwork actually loaded (six CDN thumbnails + backdrop, `naturalWidth 1920`, no fallback covers) then Logout → super admin unlock → relock → second unlock, default `/` minimal login with subtle Staff pill and muted `Super admin login` link; no localStorage/sessionStorage/cookie values and password absent from DOM. See `apps/ggclient-kiosk/README.md` for details.
 
 The historical phase verification below is kept as originally recorded:
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean.

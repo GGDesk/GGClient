@@ -19,6 +19,22 @@ pub fn swap_exe(
     staged_exe: &Path,
     current_version: &Version,
 ) -> Result<SwapReceipt, UpdateError> {
+    swap_exe_with_rename(current_exe, staged_exe, current_version, |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+/// Portable core of [`swap_exe`] with an injectable rename operation so tests
+/// can exercise the rollback path on every platform.
+pub(crate) fn swap_exe_with_rename<F>(
+    current_exe: &Path,
+    staged_exe: &Path,
+    current_version: &Version,
+    rename: F,
+) -> Result<SwapReceipt, UpdateError>
+where
+    F: Fn(&Path, &Path) -> std::io::Result<()>,
+{
     let parent = current_exe
         .parent()
         .ok_or_else(|| UpdateError::Swap("current executable has no parent directory".into()))?;
@@ -43,14 +59,14 @@ pub fn swap_exe(
             ))
         })?;
     }
-    std::fs::rename(current_exe, &old_exe).map_err(|err| {
+    rename(current_exe, &old_exe).map_err(|err| {
         UpdateError::Swap(format!(
             "cannot move current executable to {}: {err}",
             old_exe.display()
         ))
     })?;
-    if let Err(rename_err) = std::fs::rename(staged_exe, current_exe) {
-        return match std::fs::rename(&old_exe, current_exe) {
+    if let Err(rename_err) = rename(staged_exe, current_exe) {
+        return match rename(&old_exe, current_exe) {
             Ok(()) => Err(UpdateError::Swap(format!(
                 "cannot place staged executable: {rename_err}; rolled back to previous executable"
             ))),

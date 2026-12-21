@@ -3,9 +3,10 @@
 //! Security posture:
 //! - The customer access token lives only in managed in-memory state. It is
 //!   never written to disk, logged, or returned to the webview.
-//! - Customer and staff passwords are forwarded once to the agent and never
-//!   logged, stored or echoed back. The staff password is dropped as soon as
-//!   the one-shot `staff_unlock` IPC request settles.
+//! - Customer, staff and super admin passwords are forwarded once to the
+//!   agent and never logged, stored or echoed back. The staff/super admin
+//!   password is dropped as soon as the one-shot `staff_unlock` /
+//!   `superadmin_unlock` IPC request settles.
 //! - The only IPC methods the frontend can trigger are the commands in the
 //!   `invoke_handler` allowlist below (customer session, station status, game
 //!   library/launch, first-run setup and audited staff lockdown). Game /
@@ -13,9 +14,9 @@
 //!   before being sent to the local agent. The kiosk frontend never receives
 //!   filesystem paths or device tokens: setup responses contain only
 //!   `path_added`/`path_source` flags, and setup request paths are forwarded
-//!   once to the local agent and never echoed back. Staff and setup IPC errors
-//!   are re-worded here so raw agent messages, paths or stack traces never
-//!   reach the webview.
+//!   once to the local agent and never echoed back. Staff, super admin and
+//!   setup IPC errors are re-worded here so raw agent messages, paths or stack
+//!   traces never reach the webview.
 
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ const MAX_IDENTIFIER_CHARS: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
 const MAX_STAFF_EMAIL_CHARS: usize = 255;
 const MAX_STAFF_PASSWORD_BYTES: usize = 256;
+const MAX_SUPERADMIN_PASSWORD_CHARS: usize = 256;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 200;
 const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_TOKEN_BYTES: usize = 4096;
@@ -392,6 +394,11 @@ struct StaffUnlockRequest<'a> {
     password: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SuperadminUnlockRequest<'a> {
+    password: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -768,6 +775,39 @@ fn validate_staff_reason(raw: Option<String>) -> Result<Option<String>, CommandE
     Ok(Some(trimmed.to_string()))
 }
 
+/// Validates a super admin password from the webview: 1..=256 characters,
+/// no control characters. Never trims or logs the value.
+fn validate_superadmin_password(password: String) -> Result<String, CommandError> {
+    if password.is_empty() {
+        return Err(CommandError::new(
+            "invalid_request",
+            "Enter the super admin password.",
+        ));
+    }
+    if password.chars().count() > MAX_SUPERADMIN_PASSWORD_CHARS {
+        return Err(CommandError::new(
+            "invalid_request",
+            "That password is too long.",
+        ));
+    }
+    if password.chars().any(|c| c.is_control()) {
+        return Err(CommandError::new(
+            "invalid_request",
+            "That password contains characters that aren't allowed.",
+        ));
+    }
+    Ok(password)
+}
+
+fn build_superadmin_unlock_params(password: &str) -> Result<Value, CommandError> {
+    serde_json::to_value(SuperadminUnlockRequest { password }).map_err(|_| {
+        CommandError::new(
+            "internal_error",
+            "The super admin request couldn't be prepared. Please try again.",
+        )
+    })
+}
+
 fn build_staff_unlock_params(
     email: &str,
     password: &str,
@@ -804,10 +844,28 @@ fn sanitize_staff_ipc_error(code: &str) -> CommandError {
     CommandError::new(code, message)
 }
 
+/// Rewords super admin IPC failures so raw agent text never reaches the
+/// webview. Codes are preserved for frontend copy mapping.
+fn sanitize_superadmin_ipc_error(code: &str) -> CommandError {
+    let message = match code {
+        "invalid_credentials" => "Incorrect super admin password.",
+        "forbidden" => "Super admin access isn't allowed on this station.",
+        "invalid_request" => "Check the super admin password and try again.",
+        _ => return sanitize_staff_ipc_error(code),
+    };
+    CommandError::new(code, message)
+}
+
 async fn staff_ipc_request(method: &str, params: Value) -> Result<Value, CommandError> {
     ipc_request(method, params)
         .await
         .map_err(|error| sanitize_staff_ipc_error(&error.code))
+}
+
+async fn superadmin_ipc_request(method: &str, params: Value) -> Result<Value, CommandError> {
+    ipc_request(method, params)
+        .await
+        .map_err(|error| sanitize_superadmin_ipc_error(&error.code))
 }
 
 fn normalize_staff_unlock_result(
@@ -1253,6 +1311,21 @@ async fn staff_unlock(
 }
 
 #[tauri::command]
+async fn superadmin_unlock(password: String) -> Result<StaffUnlockResult, CommandError> {
+    let password = validate_superadmin_password(password)?;
+    let params = build_superadmin_unlock_params(&password)?;
+
+    // Never log, store or echo the password. The local copy is dropped before
+    // awaiting the agent; only the one-shot IPC payload carries it.
+    drop(password);
+
+    let result = superadmin_ipc_request("superadmin_unlock", params).await?;
+    let wire: StaffUnlockResultWire =
+        serde_json::from_value(result).map_err(|_| invalid_staff_response_error())?;
+    normalize_staff_unlock_result(wire)
+}
+
+#[tauri::command]
 async fn staff_lock() -> Result<StaffLockResult, CommandError> {
     // The agent requires a literal empty object for strict `{}` params.
     let result = staff_ipc_request("staff_lock", json!({})).await?;
@@ -1423,6 +1496,7 @@ pub fn run() {
             list_games,
             launch_game,
             staff_unlock,
+            superadmin_unlock,
             staff_lock,
             get_lockdown_status,
             get_setup_state,
@@ -1495,6 +1569,63 @@ mod tests {
                 .code,
             "invalid_request"
         );
+    }
+
+    #[test]
+    fn superadmin_unlock_validates_password_and_builds_strict_params() {
+        assert_eq!(
+            validate_superadmin_password("s".into()).unwrap(),
+            "s"
+        );
+        assert!(validate_superadmin_password("x".repeat(MAX_SUPERADMIN_PASSWORD_CHARS)).is_ok());
+        let empty = validate_superadmin_password(String::new()).unwrap_err();
+        assert_eq!(empty.code, "invalid_request");
+        assert_eq!(empty.message, "Enter the super admin password.");
+        let long =
+            validate_superadmin_password("x".repeat(MAX_SUPERADMIN_PASSWORD_CHARS + 1)).unwrap_err();
+        assert_eq!(long.code, "invalid_request");
+        for bad in ["bad\npassword", "bad\rpassword", "bad\0password", "bad\tpassword"] {
+            let error = validate_superadmin_password(bad.into()).unwrap_err();
+            assert_eq!(error.code, "invalid_request");
+            assert!(!error.message.contains(bad));
+        }
+
+        let params = build_superadmin_unlock_params("panel-secret").unwrap();
+        assert_eq!(params, json!({ "password": "panel-secret" }));
+        assert_eq!(params.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn superadmin_ipc_errors_are_rewritten_and_keep_their_codes() {
+        let credentials = sanitize_superadmin_ipc_error("invalid_credentials");
+        assert_eq!(credentials.code, "invalid_credentials");
+        assert_eq!(credentials.message, "Incorrect super admin password.");
+
+        let invalid = sanitize_superadmin_ipc_error("invalid_request");
+        assert_eq!(invalid.code, "invalid_request");
+        assert_eq!(
+            invalid.message,
+            "Check the super admin password and try again."
+        );
+
+        let forbidden = sanitize_superadmin_ipc_error("forbidden");
+        assert_eq!(forbidden.code, "forbidden");
+        assert_eq!(
+            forbidden.message,
+            "Super admin access isn't allowed on this station."
+        );
+
+        for code in [
+            "rate_limited",
+            "maintenance_active",
+            "lockdown_not_installed",
+            "agent_unreachable",
+            "some_future_code",
+        ] {
+            let error = sanitize_superadmin_ipc_error(code);
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, sanitize_staff_ipc_error(code).message);
+        }
     }
 
     #[test]

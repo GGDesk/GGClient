@@ -137,17 +137,24 @@ account changes are attempted first.
 2. On boot, Winlogon autologs on `GGKiosk`, whose shell is the kiosk app via
    Shell Launcher, with Keyboard Filter active. The Agent reconciles startup:
    pending WEKF rules are re-applied and `keyboard_filter_pending` cleared.
-3. **Staff unlock.** From the kiosk, staff submit email/password/reason over
-   the kiosk IPC `staff_unlock`. The Agent calls
-   `POST /api/v1/device/staff-unlock` with the device token. The API requires
+3. **Staff or super admin unlock.** From the kiosk, staff submit
+   email/password/reason over the kiosk IPC `staff_unlock`; from the customer
+   login screen, `Super admin login` opens a password-only dialog over the
+   kiosk IPC `superadmin_unlock` (the password is set/updated in GGDesk Panel
+   and never configured locally). The Agent calls
+   `POST /api/v1/device/staff-unlock` or
+   `POST /api/v1/device/superadmin-unlock` with the device token. The API requires
    an active user with the same password, an active membership in the PC's
    tenant (and matching branch for branch-scoped memberships) and permission
    `pcs.manage` or `devices.manage` (owner, manager, technician allowed;
    cashier forbidden). Wrong/invalid/inactive/missing/branch-mismatch
    credentials return 401 `invalid_credentials`; lacking permission returns 403
    `forbidden`. The API writes `device.staff_unlock` or
-   `device.staff_unlock.denied` audit rows (reason category only; never the
-   password) and returns an authorization id, staff name and expiry. The Agent
+   `device.staff_unlock.denied` (respectively
+   `device.superadmin_unlock`/`device.superadmin_unlock.denied`) audit rows
+   (reason category only; never the password) and returns an authorization id,
+   staff name (`Super admin` for super admin; `staff_user_id` may be `null`
+   when the tenant has no active owner) and expiry. The Agent
    persists `authorized` + `maintenance.unlock_requested` and returns
    `maintenance_pending` to the kiosk **before** the background worker sets
    `AutoAdminLogon=0` and logs off kiosk sessions. Then the state becomes
@@ -196,9 +203,11 @@ account changes are attempted first.
   disables autologon and drops kiosk sessions; it does not create Windows
   accounts or grant elevation. A person with a valid Windows account on the PC
   must sign in interactively.
-- **API dependency:** `staff_unlock` requires the GGDesk API to be reachable
-  (8 s timeout); there is no offline unlock. Denied attempts are journaled with
-  reason categories only. Rate limits map to `rate_limited`.
+- **API dependency:** `staff_unlock` and `superadmin_unlock` require the
+  GGDesk API to be reachable (8 s timeout); there is no offline unlock. Denied
+  attempts are journaled with reason categories only (never the password or
+  email). Rate limits map to `rate_limited`. Wrong super admin passwords map
+  to `invalid_credentials` with the same generic copy as staff unlocks.
 - **Reboots:** apply/remove require a reboot for some/all settings (feature
   enable, Shell Launcher, policy restore, autologon changes); relock schedules
   one reboot. First apply of Keyboard Filter may land in `needs_reboot` with
@@ -206,9 +215,9 @@ account changes are attempted first.
 - **Duration bounds:** per-window authorization is 300–3600 s (default 900 s);
   expiry is checked every ~5 s locally, so relock starts within a few seconds
   of `expires_at`.
-- **Kiosk app compatibility:** `staff_unlock`/`staff_lock`/`get_lockdown_status`
+- **Kiosk app compatibility:** `staff_unlock`/`superadmin_unlock`/`staff_lock`/`get_lockdown_status`
   remain optional for kiosk builds; older kiosks keep working on the Phase 1
-  methods. Kiosk UI work is tracked separately.
+  methods but cannot use the super admin login until updated.
 
 ### 3.6 First-run setup and workspace branding
 
@@ -245,10 +254,10 @@ name from `get_status.workspace_name` (no logo tile or image).
 ## 4. Kiosk design (Tauri 2 + React/TS, Phase 3+)
 
 - Premium gaming-launcher look (not an admin dashboard): dark-first, strong typography, real game artwork from assignments, clean library grid and prominent remaining-time indicator. Brand-consistent with Panel, visually distinct.
-- React/TS frontend talks **only** to Tauri commands implemented in `src-tauri` (`login_customer`, `logout_customer`, `refresh_customer`, `get_agent_status`, `list_games`, `launch_game`, `get_setup_state`, `get_setup_games`, `setup_connect_workspace`, `setup_set_game_path`, `setup_complete`, `staff_unlock`, `staff_lock`, `get_lockdown_status`); those commands are the only ones in the Tauri capability allowlist. No Tauri shell plugin, no arbitrary fs access, strict CSP, no remote content.
+- React/TS frontend talks **only** to Tauri commands implemented in `src-tauri` (`login_customer`, `logout_customer`, `refresh_customer`, `get_agent_status`, `list_games`, `launch_game`, `get_setup_state`, `get_setup_games`, `setup_connect_workspace`, `setup_set_game_path`, `setup_complete`, `staff_unlock`, `superadmin_unlock`, `staff_lock`, `get_lockdown_status`); those commands are the only ones in the Tauri capability allowlist. No Tauri shell plugin, no arbitrary fs access, strict CSP, no remote content.
 - **Startup phases** `booting | setup | login | home`: startup calls `get_setup_state` and routes to the full-screen `SetupWizard` when `needs_setup`, else to login. Browser previews: `?preview=setup` (wizard), `?preview=home` (seeded home session, unchanged), default (login).
 - **Setup wizard:** Step 1 connects the workspace (slug + password-style device token, inline validation, helper copy pointing to GGDesk Panel, success shows café name); Step 2 lists panel/local/default games as cards with artwork/description and a `Path added` or `Add path` badge, inline executable path input + Save with inline errors, and a `Finish setup` primary action disabled until at least one path is added. Neutral white/grey/black chrome; red only for genuine errors; designed to fit 1270×715 and 960×600 without page overflow.
-- **Simplified customer login:** sign-in form only (username/email + password + Sign in, inline errors) on a plain dark background, with a very subtle Staff pill opening the staff maintenance dialog. No marketing hero, artwork panels or brand clutter.
+- **Simplified customer login:** sign-in form only (username/email + password + Sign in, inline errors) on a plain dark background, with a small muted **Super admin login** link under Sign in (opens the password-only `SuperAdminDialog`) and a very subtle Staff pill opening the staff maintenance dialog. Super admin success follows the same maintenance overlay path as staff unlock; the password is set in GGDesk Panel, never locally, and is never stored or logged. No marketing hero, artwork panels or brand clutter.
 - **Home:** top bar shows the café name as plain text from agent `workspace_name` (gracefully truncated; fallback `GGDesk Station`), station pill, wallet/profile/logout and Staff pill. Library comes only from `list_games`; when empty it shows “No games configured yet, ask staff to add a game path in setup”.
 - Customer auth: username/password via existing `POST /auth/customer/login` (password held in memory only, never persisted; token likewise in memory / OS-protected storage if caching is ever needed). QR/PIN is an extension point for a future API credential type — not built against a nonexistent endpoint.
 - **Blocker for real sessions:** device-authenticated session start/end endpoints do not exist yet (API gap #1 in `API_AUDIT.md`). Kiosk Phase 3 can build UI + login + catalogue display, but launching into a billable session needs that API work; staff session endpoints must never be called with a customer token.
@@ -287,7 +296,7 @@ docs/                          ARCHITECTURE, API_AUDIT, IPC_CONTRACT, LOCAL_STAT
 | **1. Agent foundation** | Workspace + crates above; service skeleton (SCM + console dev mode); provisioning with DPAPI storage; heartbeat + backoff; `/device/me` sync incl. assignments; command store/outbox (`sync_games`); IPC server (`ping`, `get_status`); SQLite WAL + migrations + recovery; tracing JSON logs; `cargo test` green on Linux; Windows-target compile check | Implemented; portable Linux-tested, Windows code compile-checked only |
 | 2. Game execution | Assignment validation, health reporting, `list_games`/`launch_game` via IPC; first-run setup game paths + workspace cache; process-tree monitoring/stop remains future work | Partially implemented (launch + health + cached catalogue filtered to configured paths, setup wizard); no monitoring/stop yet |
 | 3. Kiosk foundation | Tauri 2 + React/TS UI, customer login, catalogue, launch via IPC, session display; **needs API device-session endpoints** | Kiosk app present in `apps/ggclient-kiosk`; device-session endpoints still absent |
-| 4. Staff Access | Staff auth via API (`POST /device/staff-unlock`, permission/branch checks, audit), `device/maintenance-event`, kiosk `staff_unlock`/`staff_lock`/`get_lockdown_status`, admin `end_maintenance`, schema v2, portable state machine | Backend implemented; portable Linux-tested, Windows OS effects compile-checked only |
+| 4. Staff Access | Staff auth via API (`POST /device/staff-unlock`, permission/branch checks, audit), super admin unlock (`POST /device/superadmin-unlock`, Panel-managed password, audit), `device/maintenance-event`, kiosk `staff_unlock`/`superadmin_unlock`/`staff_lock`/`get_lockdown_status`, admin `end_maintenance`, schema v2, portable state machine | Backend + kiosk login UI implemented; portable Linux-tested, Windows OS effects compile-checked only |
 | 5. Resilience & lockdown | Offline allowance, ordered end-session, reconciliation; Shell Launcher/Assigned Access, Keyboard Filter, Winlogon autologon + LSA secret, WTS logoff, reboot, admin pipe/CLI, SCM recovery | Lockdown backend implemented (Windows code compile-checked only, not Windows-tested); offline allowance/reconciliation still not implemented |
 
 Resourcing note: Phase 1 (Rust Agent) maps to **Engineer Backend**; the Tauri/React Kiosk (Phase 3+) maps to **Engineer Frontend**. No other agents write code in this repo.

@@ -7,7 +7,8 @@ use crate::{
     LockdownRemoveResult, LockdownStatusResult, PingResult, Request, Response, SetupCompleteParams,
     SetupCompleteResult, SetupConnectParams, SetupConnectResult, SetupGamesResult,
     SetupSetGamePathParams, SetupSetGamePathResult, SetupStateResult, StaffLockResult,
-    StaffUnlockParams, StaffUnlockResult, AGENT_VERSION, CLIENT_KIND_ADMIN, CLIENT_KIND_KIOSK,
+    StaffUnlockParams, StaffUnlockResult, SuperadminUnlockParams, AGENT_VERSION, CLIENT_KIND_ADMIN,
+    CLIENT_KIND_KIOSK,
 };
 
 /// Local audit sink for IPC handshakes/requests. Never receives secrets.
@@ -86,6 +87,13 @@ pub trait IpcHandler: Send + Sync {
         Err(IpcError::unsupported_method("staff_unlock"))
     }
 
+    async fn superadmin_unlock(
+        &self,
+        _params: &SuperadminUnlockParams,
+    ) -> Result<StaffUnlockResult, IpcError> {
+        Err(IpcError::unsupported_method("superadmin_unlock"))
+    }
+
     async fn staff_lock(&self) -> Result<StaffLockResult, IpcError> {
         Err(IpcError::unsupported_method("staff_lock"))
     }
@@ -160,6 +168,7 @@ pub enum MethodKind {
     ListGames,
     LaunchGame,
     StaffUnlock,
+    SuperadminUnlock,
     StaffLock,
     GetLockdownStatus,
     LockdownStatus,
@@ -181,6 +190,7 @@ impl MethodKind {
             "list_games" => Ok(MethodKind::ListGames),
             "launch_game" => Ok(MethodKind::LaunchGame),
             "staff_unlock" => Ok(MethodKind::StaffUnlock),
+            "superadmin_unlock" => Ok(MethodKind::SuperadminUnlock),
             "staff_lock" => Ok(MethodKind::StaffLock),
             "get_lockdown_status" => Ok(MethodKind::GetLockdownStatus),
             "lockdown_status" => Ok(MethodKind::LockdownStatus),
@@ -205,6 +215,7 @@ impl MethodKind {
             | MethodKind::ListGames
             | MethodKind::LaunchGame
             | MethodKind::StaffUnlock
+            | MethodKind::SuperadminUnlock
             | MethodKind::StaffLock
             | MethodKind::GetLockdownStatus
             | MethodKind::SetupState
@@ -250,6 +261,23 @@ fn parse_launch_game_params(params: &Value, method: &str) -> Result<LaunchGamePa
 
 fn parse_staff_unlock_params(params: &Value, method: &str) -> Result<StaffUnlockParams, IpcError> {
     let parsed: StaffUnlockParams = serde_json::from_value(params.clone())
+        .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
+    parsed.validate()?;
+    Ok(parsed)
+}
+
+fn parse_superadmin_unlock_params(
+    params: &Value,
+    method: &str,
+) -> Result<SuperadminUnlockParams, IpcError> {
+    // Serde can decode a single-field struct from a positional array; require
+    // an explicit object so only `{ "password": ... }` is accepted.
+    if !params.is_object() {
+        return Err(IpcError::invalid_request(format!(
+            "invalid params for {method}: expected an object"
+        )));
+    }
+    let parsed: SuperadminUnlockParams = serde_json::from_value(params.clone())
         .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
     parsed.validate()?;
     Ok(parsed)
@@ -375,6 +403,7 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
             }
         }
         MethodKind::StaffUnlock
+        | MethodKind::SuperadminUnlock
         | MethodKind::StaffLock
         | MethodKind::GetLockdownStatus
         | MethodKind::LockdownStatus
@@ -428,6 +457,16 @@ pub async fn dispatch_request_async(handler: &dyn IpcHandler, req: Request) -> R
                 Err(err) => return Response::error(id, err),
             };
             match handler.staff_unlock(&params).await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::SuperadminUnlock => {
+            let params = match parse_superadmin_unlock_params(&req.params, &req.method) {
+                Ok(params) => params,
+                Err(err) => return Response::error(id, err),
+            };
+            match handler.superadmin_unlock(&params).await {
                 Ok(result) => encode_result(id, &req.method, &result),
                 Err(err) => Response::error(id, err),
             }

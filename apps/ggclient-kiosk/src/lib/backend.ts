@@ -17,6 +17,7 @@ import type {
   StaffLockResult,
   StaffUnlockArgs,
   StaffUnlockResult,
+  SuperadminUnlockArgs,
 } from "./types";
 import { toCommandError } from "./errors";
 import { MockBackend } from "./mock";
@@ -147,6 +148,10 @@ class TauriBackend implements KioskBackend {
       // receives the strict `{ email, password, reason? }` shape.
       reason: reason ? reason : null,
     });
+  }
+
+  superadminUnlock(args: SuperadminUnlockArgs): Promise<StaffUnlockResult> {
+    return this.invoke("superadmin_unlock", { password: args.password });
   }
 
   staffLock(): Promise<StaffLockResult> {

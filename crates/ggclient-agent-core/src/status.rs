@@ -12,7 +12,7 @@ use ggclient_ipc::{
     PingResult, SetupCompleteParams, SetupCompleteResult, SetupConnectParams, SetupConnectResult,
     SetupConnectedWorkspace, SetupGame, SetupGamesResult, SetupSetGamePathParams,
     SetupSetGamePathResult, SetupStateResult, StaffLockResult, StaffUnlockParams,
-    StaffUnlockResult, CLIENT_KIND_ADMIN,
+    StaffUnlockResult, SuperadminUnlockParams, CLIENT_KIND_ADMIN,
 };
 use serde_json::Value;
 
@@ -25,8 +25,8 @@ use crate::launch::{
 };
 use crate::lockdown::{
     admin_lockdown_status, apply_lockdown, begin_end_maintenance, begin_staff_lock,
-    begin_staff_unlock, lockdown_status_for_kiosk, remove_lockdown, LockdownController,
-    MaintenanceRuntime,
+    begin_staff_unlock, begin_superadmin_unlock, lockdown_status_for_kiosk, remove_lockdown,
+    LockdownController, MaintenanceRuntime,
 };
 use crate::setup::{
     default_template, default_templates, setup_game_from_effective, setup_game_from_template,
@@ -647,6 +647,21 @@ impl IpcHandler for AgentIpcHandler {
             ));
         };
         begin_staff_unlock(runtime, params).await
+    }
+
+    async fn superadmin_unlock(
+        &self,
+        params: &SuperadminUnlockParams,
+    ) -> Result<StaffUnlockResult, IpcError> {
+        params.validate()?;
+        self.require_provisioned()?;
+        let Some(runtime) = self.maintenance.as_ref() else {
+            return Err(IpcError::new(
+                "lockdown_not_installed",
+                "Kiosk lockdown is not installed on this PC",
+            ));
+        };
+        begin_superadmin_unlock(runtime, params).await
     }
 
     async fn staff_lock(&self) -> Result<StaffLockResult, IpcError> {

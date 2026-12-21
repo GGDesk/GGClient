@@ -195,6 +195,7 @@ export interface MockBackendOptions {
 
 const PREVIEW_MAINTENANCE_DURATION_S = 900;
 const PREVIEW_MAINTENANCE_AUTH_ID = "00000000-0000-4000-8000-000000000001";
+const PREVIEW_SUPERADMIN_MAINTENANCE_AUTH_ID = "00000000-0000-4000-8000-000000000002";
 
 export class MockBackend {
   readonly mode = "preview" as const;
@@ -376,6 +377,28 @@ export class MockBackend {
     return {
       authorization_id: PREVIEW_MAINTENANCE_AUTH_ID,
       staff_name: "Alex Morgan",
+      expires_at: expiresAt,
+      duration_s: PREVIEW_MAINTENANCE_DURATION_S,
+      state: "maintenance_pending",
+    };
+  }
+
+  async superadminUnlock(args: { password: string }): Promise<StaffUnlockResult> {
+    await wait(350);
+    // Demo-friendly: any non-empty password unlocks (the real API verifies it
+    // against the password configured in GGDesk Panel).
+    if (!args.password) {
+      throw { code: "invalid_credentials", message: "Incorrect super admin password." };
+    }
+    if (this.maintenanceState !== "idle") {
+      throw { code: "maintenance_active", message: "Maintenance access is already active." };
+    }
+    const expiresAt = new Date(Date.now() + PREVIEW_MAINTENANCE_DURATION_S * 1000).toISOString();
+    this.maintenanceState = "authorized";
+    this.maintenanceExpiresAt = expiresAt;
+    return {
+      authorization_id: PREVIEW_SUPERADMIN_MAINTENANCE_AUTH_ID,
+      staff_name: "Super admin",
       expires_at: expiresAt,
       duration_s: PREVIEW_MAINTENANCE_DURATION_S,
       state: "maintenance_pending",

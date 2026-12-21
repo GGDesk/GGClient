@@ -261,13 +261,33 @@ impl fmt::Debug for StaffUnlockRequest {
     }
 }
 
+/// Request body for `POST /device/superadmin-unlock`. `Debug` never prints the
+/// password.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuperadminUnlockRequest {
+    pub password: String,
+    pub duration_s: u32,
+}
+
+impl fmt::Debug for SuperadminUnlockRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SuperadminUnlockRequest")
+            .field("password", &"<redacted>")
+            .field("duration_s", &self.duration_s)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StaffUnlockResponse {
     pub authorization_id: Uuid,
     pub pc_id: Uuid,
     pub tenant_id: Uuid,
     pub branch_id: Uuid,
-    pub staff_user_id: Uuid,
+    /// Owner membership recorded by the API. The superadmin endpoint returns
+    /// `null` when the tenant has no active owner, so this is optional.
+    #[serde(default)]
+    pub staff_user_id: Option<Uuid>,
     pub staff_name: String,
     pub expires_at: String,
     pub server_time: String,
@@ -540,6 +560,15 @@ pub trait DeviceApi: Send + Sync {
         })
     }
 
+    async fn superadmin_unlock(
+        &self,
+        _request: SuperadminUnlockRequest,
+    ) -> Result<StaffUnlockResponse, ApiError> {
+        Err(ApiError::Config {
+            message: "superadmin_unlock is not supported by this API client".to_string(),
+        })
+    }
+
     async fn maintenance_event(
         &self,
         _request: MaintenanceEventRequest,
@@ -744,6 +773,14 @@ impl DeviceApi for HttpDeviceApi {
         request: StaffUnlockRequest,
     ) -> Result<StaffUnlockResponse, ApiError> {
         self.send_staff_json(self.device_url("staff-unlock"), &request)
+            .await
+    }
+
+    async fn superadmin_unlock(
+        &self,
+        request: SuperadminUnlockRequest,
+    ) -> Result<StaffUnlockResponse, ApiError> {
+        self.send_staff_json(self.device_url("superadmin-unlock"), &request)
             .await
     }
 
@@ -1308,6 +1345,130 @@ mod tests {
                 event: "failed".into(),
                 authorization_id: Uuid::new_v4(),
                 detail: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Unavailable { .. }), "{err:?}");
+        assert_eq!(err.code(), "api_unreachable");
+    }
+
+    #[tokio::test]
+    async fn superadmin_unlock_posts_password_and_parses_response() {
+        let (server, api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                r#"{"authorization_id":"11111111-1111-4111-8111-111111111111","pc_id":"22222222-2222-4222-8222-222222222222","tenant_id":"33333333-3333-4333-8333-333333333333","branch_id":"44444444-4444-4444-8444-444444444444","staff_user_id":null,"staff_name":"Super admin","expires_at":"2026-12-21T00:15:00Z","server_time":"2026-12-21T00:00:00Z","duration_s":900}"#.to_string(),
+            )
+        }));
+        let request = SuperadminUnlockRequest {
+            password: "super-secret-password".into(),
+            duration_s: 900,
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("super-secret-password"));
+        assert!(debug.contains("redacted"));
+        let resp = api
+            .superadmin_unlock(request)
+            .await
+            .expect("superadmin unlock");
+        assert_eq!(resp.staff_name, "Super admin");
+        assert_eq!(resp.duration_s, 900);
+        assert!(resp.staff_user_id.is_none());
+
+        let captured = server.captured.lock().unwrap();
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].path, "/api/v1/device/superadmin-unlock");
+        assert_eq!(captured[0].token.as_deref(), Some("ggdev_secret_token"));
+        let body: Value = serde_json::from_str(&captured[0].body).unwrap();
+        let map = body.as_object().unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(body["password"], "super-secret-password");
+        assert_eq!(body["duration_s"], 900);
+    }
+
+    #[tokio::test]
+    async fn superadmin_unlock_maps_contract_errors_without_leaking_password() {
+        // 401 -> invalid_credentials (API message preserved, password absent)
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                401,
+                vec![],
+                r#"{"error":{"code":"invalid_credentials","message":"Incorrect super admin password."}}"#
+                    .to_string(),
+            )
+        }));
+        let err = api
+            .superadmin_unlock(SuperadminUnlockRequest {
+                password: "wrong-superadmin-password".into(),
+                duration_s: 900,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ApiError::Unauthorized { code, message, .. }
+                    if code == "invalid_credentials"
+                        && message == "Incorrect super admin password."
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.code(), "invalid_credentials");
+        assert!(!err.to_string().contains("wrong-superadmin-password"));
+
+        // 403 -> forbidden
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                403,
+                vec![],
+                r#"{"error":{"code":"forbidden","message":"No"}}"#.to_string(),
+            )
+        }));
+        let err = api
+            .superadmin_unlock(SuperadminUnlockRequest {
+                password: "wrong-superadmin-password".into(),
+                duration_s: 900,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Forbidden { ref code, .. } if code == "forbidden"));
+        assert_eq!(err.code(), "forbidden");
+        assert!(err.is_forbidden());
+
+        // 429 -> rate_limited
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                429,
+                vec![("Retry-After".to_string(), "3".to_string())],
+                r#"{"error":{"code":"rate_limited","message":"Slow down"}}"#.to_string(),
+            )
+        }));
+        let err = api
+            .superadmin_unlock(SuperadminUnlockRequest {
+                password: "wrong-superadmin-password".into(),
+                duration_s: 900,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::RateLimited { ref code, .. } if code == "rate_limited"),
+            "{err:?}"
+        );
+        assert_eq!(err.code(), "rate_limited");
+
+        // 500 -> api_unreachable
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                500,
+                vec![],
+                r#"{"error":{"code":"internal_error","message":"Oops"}}"#.to_string(),
+            )
+        }));
+        let err = api
+            .superadmin_unlock(SuperadminUnlockRequest {
+                password: "wrong-superadmin-password".into(),
+                duration_s: 900,
             })
             .await
             .unwrap_err();

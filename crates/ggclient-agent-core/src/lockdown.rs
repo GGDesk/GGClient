@@ -12,10 +12,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ggclient_agent_storage::{LockdownRecord, StorageError};
-use ggclient_api::{ApiError, DeviceApi, MaintenanceEventRequest, StaffUnlockRequest};
+use ggclient_api::{
+    ApiError, DeviceApi, MaintenanceEventRequest, StaffUnlockRequest, StaffUnlockResponse,
+    SuperadminUnlockRequest,
+};
 use ggclient_ipc::{
     EndMaintenanceResult, GetLockdownStatusResult, IpcError, StaffLockResult, StaffUnlockParams,
-    StaffUnlockResult,
+    StaffUnlockResult, SuperadminUnlockParams,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -174,6 +177,22 @@ pub fn map_api_error(err: &ApiError) -> IpcError {
             "api_unreachable",
             "The GGDesk API could not be reached. Try again.",
         ),
+    }
+}
+
+/// Maps API failures for super admin unlocks. The API returns a generic 401
+/// for wrong or unconfigured passwords; it is surfaced with the same stable
+/// `invalid_credentials` code as staff unlocks but super-admin-specific copy.
+pub fn map_superadmin_api_error(err: &ApiError) -> IpcError {
+    match err {
+        ApiError::Unauthorized { .. } => {
+            IpcError::new("invalid_credentials", "Incorrect super admin password.")
+        }
+        ApiError::Forbidden { .. } => IpcError::new(
+            "forbidden",
+            "Super admin access is not allowed for this station",
+        ),
+        _ => map_api_error(err),
     }
 }
 
@@ -591,14 +610,9 @@ fn error_code(code: &str, message: &str) -> IpcError {
     IpcError::new(code, message)
 }
 
-/// Authorizes a staff maintenance window via the API and schedules the async
-/// enter-maintenance side effect. The returned result is sent to the kiosk
-/// before the OS logoff runs.
-pub async fn begin_staff_unlock(
-    runtime: &MaintenanceRuntime,
-    params: &StaffUnlockParams,
-) -> Result<StaffUnlockResult, IpcError> {
-    params.validate()?;
+/// Shared pre-flight for staff and super admin unlocks: locking down state
+/// must be installed and idle before any API call is made.
+fn prepare_unlock(runtime: &MaintenanceRuntime) -> Result<u32, IpcError> {
     let record = read_record(&runtime.store)?.ok_or_else(|| {
         error_code(
             "lockdown_not_installed",
@@ -626,38 +640,30 @@ pub async fn begin_staff_unlock(
             "Kiosk lockdown is not installed on this PC",
         ));
     }
-    let duration_s = record.maintenance_duration_s.unwrap_or(900);
-    let Some(api) = runtime.api.as_ref() else {
-        journal(
-            &runtime.store,
-            "maintenance.denied",
-            None,
-            &json!({"category": "api_unreachable"}),
-        );
-        return Err(error_code(
-            "api_unreachable",
-            "The GGDesk API is unavailable. Try again.",
-        ));
-    };
-    let request = StaffUnlockRequest {
-        email: params.email.trim().to_string(),
-        password: params.password.clone(),
-        reason: params.reason.clone(),
-        duration_s,
-    };
-    let response = match api.staff_unlock(request).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            let mapped = map_api_error(&err);
-            journal(
-                &runtime.store,
-                "maintenance.denied",
-                None,
-                &json!({"category": mapped.code}),
-            );
-            return Err(mapped);
-        }
-    };
+    Ok(record.maintenance_duration_s.unwrap_or(900))
+}
+
+fn journal_unlock_denied(
+    runtime: &MaintenanceRuntime,
+    authorization_id: Option<&str>,
+    category: &str,
+) {
+    journal(
+        &runtime.store,
+        "maintenance.denied",
+        authorization_id,
+        &json!({"category": category}),
+    );
+}
+
+/// Applies an authorized API response to the persisted maintenance state,
+/// schedules the async enter-maintenance side effect and builds the kiosk
+/// result. Never persists secrets.
+fn apply_unlock_response(
+    runtime: &MaintenanceRuntime,
+    response: StaffUnlockResponse,
+    reason: Option<&str>,
+) -> Result<StaffUnlockResult, IpcError> {
     let now = runtime.clock.now();
     let started_at = iso(now);
     let updated_at = started_at.clone();
@@ -665,11 +671,10 @@ pub async fn begin_staff_unlock(
     let mut rec = read_record(&runtime.store)?
         .ok_or_else(|| error_code("lockdown_not_installed", "Kiosk lockdown is not installed"))?;
     if rec.maintenance_state != MAINTENANCE_STATE_IDLE {
-        journal(
-            &runtime.store,
-            "maintenance.denied",
+        journal_unlock_denied(
+            runtime,
             Some(&response.authorization_id.to_string()),
-            &json!({"category": "maintenance_active"}),
+            "maintenance_active",
         );
         return Err(error_code(
             "maintenance_active",
@@ -678,13 +683,11 @@ pub async fn begin_staff_unlock(
     }
     rec.maintenance_state = MAINTENANCE_STATE_AUTHORIZED.to_string();
     rec.maintenance_authorization_id = Some(response.authorization_id.to_string());
-    rec.maintenance_staff_user_id = Some(response.staff_user_id.to_string());
+    rec.maintenance_staff_user_id = response.staff_user_id.map(|id| id.to_string());
     rec.maintenance_staff_name = Some(response.staff_name.clone());
     rec.maintenance_expires_at = Some(response.expires_at.clone());
     rec.maintenance_started_at = Some(started_at);
-    rec.maintenance_reason = params
-        .reason
-        .as_ref()
+    rec.maintenance_reason = reason
         .map(|r| r.trim().chars().take(200).collect::<String>())
         .filter(|r| !r.is_empty());
     rec.last_error = None;
@@ -709,6 +712,73 @@ pub async fn begin_staff_unlock(
         duration_s: response.duration_s,
         state: "maintenance_pending".to_string(),
     })
+}
+
+/// Authorizes a staff maintenance window via the API and schedules the async
+/// enter-maintenance side effect. The returned result is sent to the kiosk
+/// before the OS logoff runs.
+pub async fn begin_staff_unlock(
+    runtime: &MaintenanceRuntime,
+    params: &StaffUnlockParams,
+) -> Result<StaffUnlockResult, IpcError> {
+    params.validate()?;
+    let duration_s = prepare_unlock(runtime)?;
+    let Some(api) = runtime.api.as_ref() else {
+        journal_unlock_denied(runtime, None, "api_unreachable");
+        return Err(error_code(
+            "api_unreachable",
+            "The GGDesk API is unavailable. Try again.",
+        ));
+    };
+    let request = StaffUnlockRequest {
+        email: params.email.trim().to_string(),
+        password: params.password.clone(),
+        reason: params.reason.clone(),
+        duration_s,
+    };
+    let response = match api.staff_unlock(request).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            let mapped = map_api_error(&err);
+            journal_unlock_denied(runtime, None, &mapped.code);
+            return Err(mapped);
+        }
+    };
+    apply_unlock_response(runtime, response, params.reason.as_deref())
+}
+
+/// Authorizes a maintenance window with the tenant's Panel-managed super admin
+/// password. Mirrors [`begin_staff_unlock`] but never sends or journals the
+/// password anywhere except the one API request.
+pub async fn begin_superadmin_unlock(
+    runtime: &MaintenanceRuntime,
+    params: &SuperadminUnlockParams,
+) -> Result<StaffUnlockResult, IpcError> {
+    params.validate()?;
+    let duration_s = prepare_unlock(runtime)?;
+    let Some(api) = runtime.api.as_ref() else {
+        journal_unlock_denied(runtime, None, "api_unreachable");
+        return Err(error_code(
+            "api_unreachable",
+            "The GGDesk API is unavailable. Try again.",
+        ));
+    };
+    let request = SuperadminUnlockRequest {
+        password: params.password.clone(),
+        duration_s,
+    };
+    let response = match api.superadmin_unlock(request).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            let mapped = map_superadmin_api_error(&err);
+            journal_unlock_denied(runtime, None, &mapped.code);
+            return Err(mapped);
+        }
+    };
+    // The maintenance overlay always identifies this unlock as "Super admin".
+    let mut response = response;
+    response.staff_name = "Super admin".to_string();
+    apply_unlock_response(runtime, response, None)
 }
 
 /// Manual kiosk relock request: requires authorized/active maintenance.

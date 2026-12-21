@@ -84,6 +84,7 @@ without crashing; no raw paths, stack traces or OS error details cross IPC.
 | `setup_complete` | `{}` (or `{game_ids?: [string]}`; `deny_unknown_fields`) | Requires a connected workspace (`workspace_not_connected`) and at least one game with an added path (`setup_incomplete`); when `game_ids` is supplied every ID must have an added path. Persists the completed flag, journals `setup.completed`, returns `{completed: true}`. Idempotent when re-run |
 | `launch_game` | `{game_id, installation_id}` | `{launched: true, game_id}`; the agent revalidates against its snapshot + filesystem and launches only assigned executables |
 | `staff_unlock` | `{email, password, reason?}` | `{authorization_id, staff_name, expires_at, duration_s, state: "maintenance_pending"}` |
+| `superadmin_unlock` | `{password}` (`deny_unknown_fields`; object only, arrays rejected) | Same `{authorization_id, staff_name: "Super admin", expires_at, duration_s, state: "maintenance_pending"}` result and maintenance overlay flow as `staff_unlock`, using the single Panel-managed super admin password. Kiosk-channel only |
 | `staff_lock` | `{}` (literal empty object) | `{state: "relocking"}` |
 | `get_lockdown_status` | `{}` (literal empty object) | `{lockdown_state: "inactive"\|"installed"\|"needs_reboot"\|"error", maintenance_state: "idle"\|"authorized"\|"active"\|"relocking", maintenance_expires_at: string\|null, kiosk_user: string\|null}` |
 
@@ -130,6 +131,41 @@ Not yet implemented (return `unsupported_method`):
   the mapped error code; maintenance state remains `idle`.
 - Requesting unlock while maintenance is already authorized/active/relocking
   returns `maintenance_active`.
+
+### `superadmin_unlock`
+
+- `password`: exactly the single field (`deny_unknown_fields`, must be a JSON
+  object); 1–256 characters, non-empty, no control characters; never trimmed,
+  logged, audited, stored, journaled, returned or included in `Debug` output
+  (prints `<redacted>`). Never creates an auth session or token. The password
+  itself is set and updated in GGDesk Panel — never configured locally.
+- Kiosk-channel only: admin-channel requests, and kiosk methods on the admin
+  channel, return `unsupported_method`. Synchronous `dispatch_request` rejects
+  it as requiring async dispatch; `dispatch_request_async` validates the params
+  before invoking the handler.
+- Requires a provisioned agent with a readable device token
+  (`agent_not_ready` otherwise) and an installed lockdown record with idle
+  maintenance (`lockdown_not_installed` / `maintenance_active` otherwise).
+- Calls `POST /api/v1/device/superadmin-unlock` with `X-Device-Token`, the
+  configured `maintenance_duration_s` (default 900 s, 300–3600) and an 8 s
+  timeout. The API verifies the tenant's super admin password (rate-limited);
+  it returns `StaffUnlockResponse` with `staff_name: "Super admin"` and
+  `staff_user_id` possibly `null` when the tenant has no active owner. API
+  error mapping:
+  - 401 `invalid_credentials` → `invalid_credentials`, message
+    `Incorrect super admin password.`
+  - 403 `forbidden` → `forbidden` (super-admin-specific copy)
+  - 429 → `rate_limited`
+  - 5xx / network / timeout → `api_unreachable`
+  - other validation/contract errors → `invalid_request` / shared mapping
+- On success, follows the same maintenance state transition as `staff_unlock`:
+  persists `authorized` (authorization id, optional staff id, staff name
+  `Super admin`, expiry, start time — no password, no reason), journals
+  `maintenance.unlock_requested` (never the password), returns
+  `maintenance_pending`, then the background worker enters maintenance.
+- On denial, journals `maintenance.denied` with `{category}` only (never the
+  password) and returns the mapped error code; maintenance state remains
+  `idle`.
 
 ### `staff_lock`
 

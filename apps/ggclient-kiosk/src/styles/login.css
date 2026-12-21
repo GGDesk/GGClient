@@ -241,6 +241,33 @@
   height: 17px;
 }
 
+/* Subtle super admin entry centered under the customer sign-in form. */
+.login-superadmin-row {
+  display: flex;
+  justify-content: center;
+  margin-top: 14px;
+}
+
+.login-superadmin {
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.42);
+  font-size: 12px;
+  font-weight: 540;
+  letter-spacing: 0.005em;
+  cursor: pointer;
+  transition:
+    color 0.18s,
+    background 0.18s;
+}
+
+.login-superadmin:hover {
+  color: rgba(255, 255, 255, 0.82);
+  background: rgba(255, 255, 255, 0.05);
+}
+
 /* Very subtle staff pill so maintenance stays reachable from sign-in. */
 .login-staff {
   position: fixed;

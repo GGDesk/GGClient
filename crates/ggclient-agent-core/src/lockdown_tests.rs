@@ -17,11 +17,11 @@ use ggclient_agent_storage::{
 use ggclient_api::{
     AckRequest, ApiError, DeviceApi, DeviceCommand, DeviceMeResponse, HeartbeatRequest,
     HeartbeatResponse, MaintenanceEventRequest, MaintenanceEventResponse, StaffUnlockRequest,
-    StaffUnlockResponse,
+    StaffUnlockResponse, SuperadminUnlockRequest,
 };
 use ggclient_ipc::{
     dispatch_request_async, IpcHandler, LockdownApplyParams, Request, ShutdownController,
-    StaffUnlockParams,
+    StaffUnlockParams, SuperadminUnlockParams,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -29,9 +29,9 @@ use uuid::Uuid;
 
 use crate::lockdown::{
     admin_lockdown_status, apply_lockdown, begin_end_maintenance, begin_staff_lock,
-    begin_staff_unlock, maintenance_tick, reconcile_startup, remove_lockdown, run_maintenance_loop,
-    ApplyLockdownOutcome, ApplyLockdownSpec, DetectionReport, LockdownController, LockdownError,
-    MaintenanceRuntime, RemoveLockdownOutcome,
+    begin_staff_unlock, begin_superadmin_unlock, maintenance_tick, reconcile_startup,
+    remove_lockdown, run_maintenance_loop, ApplyLockdownOutcome, ApplyLockdownSpec,
+    DetectionReport, LockdownController, LockdownError, MaintenanceRuntime, RemoveLockdownOutcome,
 };
 use crate::status::{AdminIpcHandler, AgentIpcHandler};
 use crate::time::{Clock, RuntimeStatus};
@@ -46,6 +46,7 @@ const TOKEN: &str = "ggdev_super_secret_token_value_0123456789abcdef";
 const STAFF_EMAIL: &str = "staff@example.com";
 const STAFF_PASSWORD: &str = "correct horse battery staple";
 const STAFF_REASON: &str = "replace mouse";
+const SUPERADMIN_PASSWORD: &str = "panel-managed-superadmin-secret-42";
 const KIOSK_EXE: &str = "C:\\GGKiosk\\kiosk.exe";
 
 fn fixed_now() -> DateTime<Utc> {
@@ -152,6 +153,10 @@ fn assert_no_secrets_anywhere(store: &SharedStore) {
             !details.contains(STAFF_REASON),
             "journal {event} leaked reason"
         );
+        assert!(
+            !details.contains(SUPERADMIN_PASSWORD),
+            "journal {event} leaked super admin password"
+        );
     }
     let guard = lock_store(store);
     if let Some(rec) = guard.lockdown_state().unwrap() {
@@ -166,6 +171,7 @@ fn assert_no_secrets_anywhere(store: &SharedStore) {
         );
         assert!(!serialized.contains(STAFF_PASSWORD));
         assert!(!serialized.contains(STAFF_EMAIL));
+        assert!(!serialized.contains(SUPERADMIN_PASSWORD));
     }
 }
 
@@ -312,6 +318,8 @@ impl LockdownController for FakeController {
 struct StaffApi {
     unlock_queue: Mutex<VecDeque<Result<StaffUnlockResponse, ApiError>>>,
     unlock_requests: Mutex<Vec<StaffUnlockRequest>>,
+    superadmin_queue: Mutex<VecDeque<Result<StaffUnlockResponse, ApiError>>>,
+    superadmin_requests: Mutex<Vec<SuperadminUnlockRequest>>,
     events: Mutex<Vec<MaintenanceEventRequest>>,
 }
 
@@ -324,8 +332,16 @@ impl StaffApi {
         self.unlock_queue.lock().unwrap().push_back(result);
     }
 
+    fn push_superadmin(&self, result: Result<StaffUnlockResponse, ApiError>) {
+        self.superadmin_queue.lock().unwrap().push_back(result);
+    }
+
     fn unlock_requests(&self) -> Vec<StaffUnlockRequest> {
         self.unlock_requests.lock().unwrap().clone()
+    }
+
+    fn superadmin_requests(&self) -> Vec<SuperadminUnlockRequest> {
+        self.superadmin_requests.lock().unwrap().clone()
     }
 
     fn events(&self) -> Vec<MaintenanceEventRequest> {
@@ -339,8 +355,23 @@ fn unlock_response(expires_at: &str, duration_s: u32) -> StaffUnlockResponse {
         pc_id: Uuid::parse_str(PC_ID).unwrap(),
         tenant_id: Uuid::parse_str(TENANT_ID).unwrap(),
         branch_id: Uuid::parse_str(BRANCH_ID).unwrap(),
-        staff_user_id: Uuid::parse_str(STAFF_USER_ID).unwrap(),
+        staff_user_id: Some(Uuid::parse_str(STAFF_USER_ID).unwrap()),
         staff_name: "Jane Staff".into(),
+        expires_at: expires_at.into(),
+        server_time: "2026-12-20T10:00:00Z".into(),
+        duration_s,
+    }
+}
+
+fn superadmin_response(expires_at: &str, duration_s: u32) -> StaffUnlockResponse {
+    StaffUnlockResponse {
+        authorization_id: Uuid::parse_str(AUTH_ID).unwrap(),
+        pc_id: Uuid::parse_str(PC_ID).unwrap(),
+        tenant_id: Uuid::parse_str(TENANT_ID).unwrap(),
+        branch_id: Uuid::parse_str(BRANCH_ID).unwrap(),
+        // The API returns null when the tenant has no active owner.
+        staff_user_id: None,
+        staff_name: "Super admin".into(),
         expires_at: expires_at.into(),
         server_time: "2026-12-20T10:00:00Z".into(),
         duration_s,
@@ -387,6 +418,22 @@ impl DeviceApi for StaffApi {
             })
     }
 
+    async fn superadmin_unlock(
+        &self,
+        request: SuperadminUnlockRequest,
+    ) -> Result<StaffUnlockResponse, ApiError> {
+        self.superadmin_requests.lock().unwrap().push(request);
+        self.superadmin_queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(ApiError::Network {
+                    message: "fake superadmin queue is empty".into(),
+                })
+            })
+    }
+
     async fn maintenance_event(
         &self,
         request: MaintenanceEventRequest,
@@ -404,6 +451,12 @@ fn staff_params() -> StaffUnlockParams {
         email: STAFF_EMAIL.into(),
         password: STAFF_PASSWORD.into(),
         reason: Some(STAFF_REASON.into()),
+    }
+}
+
+fn superadmin_params() -> SuperadminUnlockParams {
+    SuperadminUnlockParams {
+        password: SUPERADMIN_PASSWORD.into(),
     }
 }
 
@@ -681,6 +734,373 @@ async fn staff_unlock_denied_api_maps_errors_and_journals_category_only() {
         assert!(!details.contains(STAFF_REASON));
     }
     assert_no_secrets_anywhere(&store);
+}
+
+// ---------------------------------------------------------------------------
+// Super admin unlock
+// ---------------------------------------------------------------------------
+
+fn assert_password_not_on_disk(dir: &Path, password: &str) {
+    let needle = password.as_bytes();
+    fn walk(path: &Path, needle: &[u8]) {
+        let entries = std::fs::read_dir(path).unwrap();
+        for entry in entries {
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                walk(&entry.path(), needle);
+            } else if file_type.is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                assert!(
+                    !bytes.windows(needle.len()).any(|window| window == needle),
+                    "state file {} contains the super admin password",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+    walk(dir, needle);
+}
+
+#[tokio::test]
+async fn superadmin_unlock_authorizes_maintenance_with_super_admin_identity() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    save_record(&store, &installed_record("2026-12-20T10:00:00Z", 900));
+
+    let clock = FakeClock::new();
+    let controller = FakeController::new();
+    let api = StaffApi::new();
+    api.push_superadmin(Ok(superadmin_response("2026-12-20T10:15:00Z", 900)));
+    let api_dyn: Arc<dyn DeviceApi> = api.clone();
+    let (runtime, worker) = MaintenanceRuntime::new(
+        Arc::clone(&store),
+        clock.clone(),
+        controller.clone(),
+        Some(api_dyn),
+    );
+    let (shutdown, worker_task) = spawn_worker(worker);
+
+    let result = begin_superadmin_unlock(&runtime, &superadmin_params())
+        .await
+        .unwrap();
+    assert_eq!(result.authorization_id, AUTH_ID);
+    assert_eq!(result.staff_name, "Super admin");
+    assert_eq!(result.expires_at, "2026-12-20T10:15:00Z");
+    assert_eq!(result.duration_s, 900);
+    assert_eq!(result.state, "maintenance_pending");
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains(SUPERADMIN_PASSWORD));
+
+    // Authorization is persisted before the background logoff starts.
+    assert_eq!(controller.enter_calls(), 0);
+    let rec = load_record(&store).unwrap();
+    assert_eq!(rec.maintenance_state, "authorized");
+    assert_eq!(rec.maintenance_authorization_id.as_deref(), Some(AUTH_ID));
+    assert_eq!(rec.maintenance_staff_user_id, None);
+    assert_eq!(rec.maintenance_staff_name.as_deref(), Some("Super admin"));
+    assert_eq!(
+        rec.maintenance_expires_at.as_deref(),
+        Some("2026-12-20T10:15:00Z")
+    );
+    assert_eq!(
+        rec.maintenance_started_at.as_deref(),
+        Some("2026-12-20T10:00:00.000Z")
+    );
+    assert_eq!(rec.maintenance_reason, None);
+
+    // The API received the password and configured duration only.
+    let requests = api.superadmin_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].password, SUPERADMIN_PASSWORD);
+    assert_eq!(requests[0].duration_s, 900);
+    let request_debug = format!("{:?}", requests[0]);
+    assert!(!request_debug.contains(SUPERADMIN_PASSWORD));
+
+    wait_until("worker enters maintenance", || {
+        controller.enter_calls() == 1
+    })
+    .await;
+    wait_until("record becomes active", || {
+        load_record(&store).unwrap().maintenance_state == "active"
+    })
+    .await;
+
+    let events = journal_rows(&store);
+    assert!(events
+        .iter()
+        .any(|(event, _)| event == "maintenance.unlock_requested"));
+    assert!(events
+        .iter()
+        .any(|(event, _)| event == "maintenance.started"));
+    for (event, details) in &events {
+        assert!(
+            !details.contains(SUPERADMIN_PASSWORD),
+            "journal {event} leaked the super admin password"
+        );
+    }
+    let api_events = api.events();
+    assert_eq!(api_events.len(), 1);
+    assert_eq!(api_events[0].event, "started");
+    assert_no_secrets_anywhere(&store);
+    assert_password_not_on_disk(dir.path(), SUPERADMIN_PASSWORD);
+
+    shutdown.shutdown();
+    let _ = worker_task.await;
+}
+
+#[tokio::test]
+async fn superadmin_unlock_wrong_password_and_api_errors_journal_category_only() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let clock = FakeClock::new();
+    let controller = FakeController::new();
+    let api = StaffApi::new();
+    let api_dyn: Arc<dyn DeviceApi> = api.clone();
+    let (runtime, _worker) =
+        MaintenanceRuntime::new(Arc::clone(&store), clock, controller.clone(), Some(api_dyn));
+
+    let cases: Vec<(ApiError, &str)> = vec![
+        (
+            ApiError::Unauthorized {
+                code: "invalid_credentials".into(),
+                message: "Incorrect super admin password.".into(),
+            },
+            "invalid_credentials",
+        ),
+        (
+            ApiError::Forbidden {
+                code: "forbidden".into(),
+                message: "forbidden".into(),
+            },
+            "forbidden",
+        ),
+        (
+            ApiError::RateLimited {
+                code: "rate_limited".into(),
+                message: "slow down".into(),
+                retry_after: Some(Duration::from_secs(30)),
+            },
+            "rate_limited",
+        ),
+        (
+            ApiError::Validation {
+                status: 422,
+                code: "validation_error".into(),
+                message: "bad body".into(),
+            },
+            "invalid_request",
+        ),
+        (
+            ApiError::Unavailable {
+                message: "connection refused".into(),
+            },
+            "api_unreachable",
+        ),
+        (
+            ApiError::Network {
+                message: "dns failure".into(),
+            },
+            "api_unreachable",
+        ),
+    ];
+
+    for (index, (error, expected_code)) in cases.into_iter().enumerate() {
+        save_record(&store, &installed_record("2026-12-20T10:00:00Z", 900));
+        api.push_superadmin(Err(error));
+        let err = begin_superadmin_unlock(&runtime, &superadmin_params())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, expected_code, "case {index}");
+        if expected_code == "invalid_credentials" {
+            assert_eq!(err.message, "Incorrect super admin password.");
+        }
+        assert!(!err.message.contains(SUPERADMIN_PASSWORD));
+        let rec = load_record(&store).unwrap();
+        assert_eq!(rec.maintenance_state, "idle");
+        assert!(rec.maintenance_authorization_id.is_none());
+        assert!(rec.maintenance_expires_at.is_none());
+    }
+
+    // Missing API client also denies without touching the record.
+    let (no_api_runtime, _no_api_worker) = MaintenanceRuntime::new(
+        Arc::clone(&store),
+        FakeClock::new(),
+        controller.clone(),
+        None::<Arc<dyn DeviceApi>>,
+    );
+    let err = begin_superadmin_unlock(&no_api_runtime, &superadmin_params())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "api_unreachable");
+    assert_eq!(load_record(&store).unwrap().maintenance_state, "idle");
+
+    assert_eq!(controller.enter_calls(), 0);
+    let denied: Vec<String> = journal_rows(&store)
+        .into_iter()
+        .filter(|(event, _)| event == "maintenance.denied")
+        .map(|(_, details)| details)
+        .collect();
+    assert_eq!(denied.len(), 7);
+    for (details, expected) in denied.iter().zip([
+        "invalid_credentials",
+        "forbidden",
+        "rate_limited",
+        "invalid_request",
+        "api_unreachable",
+        "api_unreachable",
+        "api_unreachable",
+    ]) {
+        let value: serde_json::Value = serde_json::from_str(details).unwrap();
+        assert_eq!(value["category"], expected);
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        assert!(!details.contains(SUPERADMIN_PASSWORD));
+    }
+    // Every failed request reached the fake API with the password (never in
+    // journals, errors or persisted state).
+    assert_eq!(api.superadmin_requests().len(), 6);
+    assert_no_secrets_anywhere(&store);
+    assert_password_not_on_disk(dir.path(), SUPERADMIN_PASSWORD);
+}
+
+#[tokio::test]
+async fn superadmin_handler_requires_provisioning_and_lockdown_and_validates_params() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let clock: Arc<dyn Clock> = FakeClock::new();
+    let status = Arc::new(RuntimeStatus::new());
+    let controller = FakeController::new();
+    let api = StaffApi::new();
+    let api_dyn: Arc<dyn DeviceApi> = api.clone();
+    let (runtime, _worker) = MaintenanceRuntime::new(
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        controller.clone(),
+        Some(api_dyn),
+    );
+    let handler = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::new(DevFallbackProtector::new()),
+        Arc::clone(&status),
+        config(dir.path()),
+        Arc::clone(&clock),
+    )
+    .with_maintenance(runtime.clone());
+
+    // Not provisioned yet: rejected before validation/API.
+    let response = call(
+        &handler,
+        "sa0",
+        "superadmin_unlock",
+        json!({"password": SUPERADMIN_PASSWORD}),
+    )
+    .await;
+    assert!(!response.ok);
+    let error = response.error.unwrap();
+    assert_eq!(error.code, "agent_not_ready");
+    assert!(!error.message.contains(SUPERADMIN_PASSWORD));
+    assert!(api.superadmin_requests().is_empty());
+
+    let protector = provision_store(&store);
+    save_record(&store, &installed_record("2026-12-20T10:00:00Z", 900));
+
+    // Provisioned but no lockdown maintenance runtime wired.
+    let bare = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&protector),
+        Arc::clone(&status),
+        config(dir.path()),
+        Arc::clone(&clock),
+    );
+    let response = call(
+        &bare,
+        "sa1",
+        "superadmin_unlock",
+        json!({"password": SUPERADMIN_PASSWORD}),
+    )
+    .await;
+    assert!(!response.ok);
+    let error = response.error.unwrap();
+    assert_eq!(error.code, "lockdown_not_installed");
+    assert!(!error.message.contains(SUPERADMIN_PASSWORD));
+    assert!(api.superadmin_requests().is_empty());
+
+    // Strict params: empty, too long, control chars, unknown fields, arrays.
+    for bad in [
+        json!({}),
+        json!({"password": ""}),
+        json!({"password": "x".repeat(257)}),
+        json!({"password": "line\nbreak"}),
+        json!({"password": "tab\tchar"}),
+        json!({"password": SUPERADMIN_PASSWORD, "extra": true}),
+        json!(["password"]),
+        json!(SUPERADMIN_PASSWORD),
+    ] {
+        let response = call(&handler, "sa-bad", "superadmin_unlock", bad.clone()).await;
+        assert!(!response.ok, "bad params {bad:?} unexpectedly accepted");
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "invalid_request", "bad params {bad:?}");
+        assert!(!error.message.contains(SUPERADMIN_PASSWORD));
+        assert!(api.superadmin_requests().is_empty(), "bad params {bad:?}");
+    }
+
+    // Wrong password: mapped code/message, no maintenance state change.
+    api.push_superadmin(Err(ApiError::Unauthorized {
+        code: "invalid_credentials".into(),
+        message: "Incorrect super admin password.".into(),
+    }));
+    let response = call(
+        &handler,
+        "sa-wrong",
+        "superadmin_unlock",
+        json!({"password": SUPERADMIN_PASSWORD}),
+    )
+    .await;
+    assert!(!response.ok);
+    let error = response.error.unwrap();
+    assert_eq!(error.code, "invalid_credentials");
+    assert_eq!(error.message, "Incorrect super admin password.");
+    assert!(!error.message.contains(SUPERADMIN_PASSWORD));
+    assert_eq!(load_record(&store).unwrap().maintenance_state, "idle");
+    assert_eq!(api.superadmin_requests().len(), 1);
+
+    // Success through the IPC dispatcher shares the staff unlock flow.
+    api.push_superadmin(Ok(superadmin_response("2026-12-20T10:15:00Z", 900)));
+    let response = call(
+        &handler,
+        "sa-ok",
+        "superadmin_unlock",
+        json!({"password": SUPERADMIN_PASSWORD}),
+    )
+    .await;
+    assert!(response.ok, "{:?}", response.error);
+    let serialized = serde_json::to_string(&response).unwrap();
+    assert!(!serialized.contains(SUPERADMIN_PASSWORD));
+    let result = response.result.unwrap();
+    assert_eq!(result["authorization_id"], AUTH_ID);
+    assert_eq!(result["staff_name"], "Super admin");
+    assert_eq!(result["expires_at"], "2026-12-20T10:15:00Z");
+    assert_eq!(result["duration_s"], 900);
+    assert_eq!(result["state"], "maintenance_pending");
+    assert_eq!(api.superadmin_requests().len(), 2);
+    let rec = load_record(&store).unwrap();
+    assert_eq!(rec.maintenance_state, "authorized");
+    assert_eq!(rec.maintenance_staff_name.as_deref(), Some("Super admin"));
+    assert_no_secrets_anywhere(&store);
+    assert_password_not_on_disk(dir.path(), SUPERADMIN_PASSWORD);
+
+    // Malformed raw JSON never reaches the handler or leaks the password.
+    let raw = call(
+        &handler,
+        "sa-raw",
+        "superadmin_unlock",
+        json!({"password": 42}),
+    )
+    .await;
+    assert!(!raw.ok);
+    assert_eq!(raw.error.unwrap().code, "invalid_request");
+    assert_eq!(api.superadmin_requests().len(), 2);
 }
 
 // ---------------------------------------------------------------------------

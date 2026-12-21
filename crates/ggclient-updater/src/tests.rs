@@ -18,7 +18,7 @@ use crate::source::{
     parse_custom_manifest, select_github_release, GitHubAsset, GitHubRelease, GitHubSelection,
     UpdateSource, EXE_ASSET_NAME, SHA256_ASSET_NAME,
 };
-use crate::swap::{swap_exe, SwapReceipt};
+use crate::swap::{swap_exe, swap_exe_with_rename, SwapReceipt};
 use crate::url_policy::{validate_repo, validate_update_url};
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -805,38 +805,37 @@ fn swap_exe_success_and_rollback_on_rename_failure() {
     assert_eq!(std::fs::read(&old_path).unwrap(), b"old-binary");
     assert!(!staged.exists());
 
-    // Rollback on second rename failure: make the staged parent read-only so
-    // moving the staged file to the executable directory fails after the
-    // current executable was already renamed aside.
+    // Rollback on second rename failure: inject a portable rename that fails
+    // when placing the staged file (the second rename) after the current
+    // executable was already renamed aside. This works on every platform.
     let dir2 = tempdir().unwrap();
     let current2 = dir2.path().join("ggclient-agent.exe");
-    let locked_dir = dir2.path().join("locked");
+    let locked_dir = dir2.path().join("updates/0.3.0");
     std::fs::create_dir_all(&locked_dir).unwrap();
     let staged2 = locked_dir.join("ggclient-agent.new.exe");
     std::fs::write(&current2, b"old-binary").unwrap();
     std::fs::write(&staged2, b"new-binary").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&locked_dir).unwrap().permissions();
-        perms.set_mode(0o555);
-        std::fs::set_permissions(&locked_dir, perms).unwrap();
-    }
-    let result = swap_exe(&current2, &staged2, &current_version);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&locked_dir).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&locked_dir, perms).unwrap();
-    }
+    let rename_calls = AtomicUsize::new(0);
+    let result = swap_exe_with_rename(&current2, &staged2, &current_version, |from, to| {
+        let call = rename_calls.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected rename failure",
+            ))
+        } else {
+            std::fs::rename(from, to)
+        }
+    });
+    assert_eq!(rename_calls.load(Ordering::SeqCst), 3);
     assert!(
-        matches!(result, Err(UpdateError::Swap(_))),
+        matches!(result, Err(UpdateError::Swap(ref message)) if message.contains("rolled back")),
         "got {result:?}"
     );
     assert_eq!(std::fs::read(&current2).unwrap(), b"old-binary");
     assert!(!dir2.path().join("ggclient-agent.old-0.2.0").exists());
     assert!(staged2.exists());
+    assert_eq!(std::fs::read(&staged2).unwrap(), b"new-binary");
 }
 
 struct FlakyRestarter {

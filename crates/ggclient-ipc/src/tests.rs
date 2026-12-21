@@ -27,7 +27,7 @@ use crate::{
     SetupCompleteParams, SetupCompleteResult, SetupConnectParams, SetupConnectResult,
     SetupConnectedWorkspace, SetupGamesResult, SetupSetGamePathParams, SetupSetGamePathResult,
     SetupStateResult, SetupWorkspaceInfo, StaffLockResult, StaffUnlockParams, StaffUnlockResult,
-    MAX_FRAME_BYTES,
+    SuperadminUnlockParams, MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
 use crate::{IpcTransportError, Response, ShutdownController};
@@ -37,6 +37,7 @@ struct FakeHandler {
     ping_calls: AtomicUsize,
     list_games_calls: AtomicUsize,
     launch_game_calls: AtomicUsize,
+    superadmin_calls: AtomicUsize,
     fail_status: bool,
 }
 
@@ -47,6 +48,7 @@ impl FakeHandler {
             ping_calls: AtomicUsize::new(0),
             list_games_calls: AtomicUsize::new(0),
             launch_game_calls: AtomicUsize::new(0),
+            superadmin_calls: AtomicUsize::new(0),
             fail_status: false,
         }
     }
@@ -57,6 +59,7 @@ impl FakeHandler {
             ping_calls: AtomicUsize::new(0),
             list_games_calls: AtomicUsize::new(0),
             launch_game_calls: AtomicUsize::new(0),
+            superadmin_calls: AtomicUsize::new(0),
             fail_status: true,
         }
     }
@@ -131,6 +134,20 @@ impl IpcHandler for FakeHandler {
         Ok(LaunchGameResult {
             launched: true,
             game_id: params.game_id.clone(),
+        })
+    }
+
+    async fn superadmin_unlock(
+        &self,
+        _params: &SuperadminUnlockParams,
+    ) -> Result<StaffUnlockResult, IpcError> {
+        self.superadmin_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(StaffUnlockResult {
+            authorization_id: "77777777-7777-4777-8777-777777777777".into(),
+            staff_name: "Super admin".into(),
+            expires_at: "2026-12-20T10:15:00Z".into(),
+            duration_s: 900,
+            state: "maintenance_pending".into(),
         })
     }
 
@@ -288,6 +305,10 @@ fn dispatch_only_allows_ping_and_get_status_and_validates_params() {
 
     // list_games is dispatched explicitly and serializes exactly the safe fields.
     assert_eq!(MethodKind::parse("list_games"), Ok(MethodKind::ListGames));
+    assert_eq!(
+        MethodKind::parse("superadmin_unlock"),
+        Ok(MethodKind::SuperadminUnlock)
+    );
     let resp = dispatch_request(
         &handler,
         Request {
@@ -632,6 +653,41 @@ fn lockdown_dtos_are_strict_allowlisted_and_redact_credentials() {
     assert!(!debug.contains("secret-password"));
     assert!(!debug.contains("a@example.com"));
 
+    // Super admin params allow only the password, redact it in Debug and
+    // validate 1..=256 characters with no control characters.
+    let err = serde_json::from_value::<SuperadminUnlockParams>(json!({
+        "password": "pw",
+        "unexpected": true
+    }))
+    .unwrap_err();
+    assert!(err.to_string().contains("unexpected"));
+    let super_ok: SuperadminUnlockParams = serde_json::from_value(json!({
+        "password": "s3cret-superadmin-password"
+    }))
+    .unwrap();
+    super_ok.validate().unwrap();
+    let debug = format!("{super_ok:?}");
+    assert!(!debug.contains("s3cret-superadmin-password"));
+    assert!(debug.contains("redacted"));
+    for password in ["x".repeat(256), "x".to_string()] {
+        assert!(SuperadminUnlockParams { password }.validate().is_ok());
+    }
+    for bad in [
+        "".to_string(),
+        "x".repeat(257),
+        "bad\npassword".into(),
+        "bad\0pw".into(),
+        "bad\tpw".into(),
+    ] {
+        assert_eq!(
+            SuperadminUnlockParams { password: bad }
+                .validate()
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+
     // Length validation boundaries.
     let reason_ok = StaffUnlockParams {
         email: "a@example.com".into(),
@@ -888,6 +944,7 @@ async fn admin_socket_requires_admin_client_kind_and_enforces_method_isolation()
     // Kiosk methods are rejected on the admin channel.
     for method in [
         "staff_unlock",
+        "superadmin_unlock",
         "staff_lock",
         "get_lockdown_status",
         "get_status",
@@ -1181,4 +1238,97 @@ async fn setup_methods_are_kiosk_only_and_validate_params_before_dispatch() {
         assert!(!resp.ok, "{method}");
         assert_eq!(resp.error.unwrap().code, "unsupported_method", "{method}");
     }
+}
+
+#[tokio::test]
+async fn superadmin_unlock_is_kiosk_only_and_validates_params_before_dispatch() {
+    let handler = FakeHandler::new();
+    let call = |method: &str, params: serde_json::Value| {
+        let handler = &handler;
+        let method = method.to_string();
+        async move {
+            dispatch_request_async(
+                handler,
+                Request {
+                    id: "superadmin".into(),
+                    method,
+                    params,
+                },
+            )
+            .await
+        }
+    };
+
+    let kind = MethodKind::parse("superadmin_unlock").expect("known method");
+    assert_eq!(kind.required_client_kind(), Some(crate::CLIENT_KIND_KIOSK));
+    assert_ne!(kind.required_client_kind(), Some(crate::CLIENT_KIND_ADMIN));
+
+    let secret = "super-admin-secret-password";
+    let ok = call("superadmin_unlock", json!({ "password": secret })).await;
+    assert!(ok.ok, "{:?}", ok.error);
+    assert_eq!(handler.superadmin_calls.load(Ordering::SeqCst), 1);
+    let result = ok.result.unwrap();
+    assert_eq!(result["staff_name"], "Super admin");
+    assert_eq!(result["state"], "maintenance_pending");
+    assert_eq!(result["duration_s"], 900);
+    let rendered = result.to_string();
+    assert!(!rendered.contains(secret));
+
+    // Invalid params are rejected before the handler runs, and errors never
+    // echo the submitted password.
+    for bad in [
+        json!({}),
+        json!({ "password": "" }),
+        json!({ "password": "x".repeat(257) }),
+        json!({ "password": "line\nbreak" }),
+        json!({ "password": secret, "extra": true }),
+        json!([secret]),
+        json!(secret),
+    ] {
+        let before = handler.superadmin_calls.load(Ordering::SeqCst);
+        let resp = call("superadmin_unlock", bad.clone()).await;
+        assert!(!resp.ok, "bad params {bad:?} unexpectedly accepted");
+        let error = resp.error.unwrap();
+        assert_eq!(error.code, "invalid_request", "{bad:?}");
+        if let Some(text) = bad.as_str() {
+            assert!(!error.message.contains(text));
+        }
+        if let Some(password) = bad.get("password").and_then(|value| value.as_str()) {
+            if !password.is_empty() {
+                assert!(!error.message.contains(password), "{}", error.message);
+            }
+        }
+        assert_eq!(
+            handler.superadmin_calls.load(Ordering::SeqCst),
+            before,
+            "handler must not run for invalid params"
+        );
+    }
+
+    // The sync dispatcher refuses this async method instead of running it.
+    let sync_resp = dispatch_request(
+        &handler,
+        Request {
+            id: "sync".into(),
+            method: "superadmin_unlock".into(),
+            params: json!({ "password": secret }),
+        },
+    );
+    assert!(!sync_resp.ok);
+    assert_eq!(sync_resp.error.unwrap().code, "invalid_request");
+    assert_eq!(handler.superadmin_calls.load(Ordering::SeqCst), 1);
+
+    // Admin-kind handlers cannot call it even with valid params.
+    let admin = AdminFakeHandler::new();
+    let resp = dispatch_request_async(
+        &admin,
+        Request {
+            id: "admin".into(),
+            method: "superadmin_unlock".into(),
+            params: json!({ "password": secret }),
+        },
+    )
+    .await;
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "unsupported_method");
 }

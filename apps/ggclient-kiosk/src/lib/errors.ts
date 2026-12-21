@@ -129,6 +129,25 @@ export function describeStaffError(error: CommandError): string {
   return STAFF_ERROR_COPY[error.code] ?? STAFF_UNAVAILABLE_MESSAGE;
 }
 
+const SUPERADMIN_ERROR_COPY: Record<string, string> = {
+  invalid_credentials: "Incorrect super admin password.",
+  forbidden: "Super admin access isn't allowed on this station.",
+  api_unreachable: "Can't reach GGDesk right now. Check the connection and try again.",
+  rate_limited: "Too many attempts. Wait a minute and try again.",
+  maintenance_active: "Maintenance access is already active.",
+  lockdown_not_installed: "Kiosk lockdown isn't configured on this station.",
+  invalid_request: "Check the super admin password and try again.",
+};
+
+/**
+ * Maps super admin unlock failures to friendly copy. Anything not explicitly
+ * named collapses to one safe, non-technical message; raw agent text is never
+ * shown.
+ */
+export function describeSuperAdminError(error: CommandError): string {
+  return SUPERADMIN_ERROR_COPY[error.code] ?? STAFF_UNAVAILABLE_MESSAGE;
+}
+
 const SETUP_ERROR_COPY: Record<string, string> = {
   invalid_request: "Check the setup details and try again.",
   workspace_connect_failed: "Workspace or device token is invalid.",

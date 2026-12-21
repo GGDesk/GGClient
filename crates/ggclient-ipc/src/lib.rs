@@ -2,8 +2,9 @@
 //!
 //! Framing is a 4-byte little-endian length prefix followed by UTF-8 JSON,
 //! capped at 64 KiB per frame. Exposes `ping`, `get_status`, cached `list_games`,
-//! `launch_game`, the kiosk first-run setup methods and the audited staff
-//! lockdown methods; every other method is rejected with `unsupported_method`.
+//! `launch_game`, the kiosk first-run setup methods, the audited staff
+//! lockdown methods and the super admin maintenance unlock; every other
+//! method is rejected with `unsupported_method`.
 //! New setup requests are validated here before any handler or OS call runs.
 
 use std::sync::Arc;
@@ -581,6 +582,38 @@ impl StaffUnlockParams {
                     "invalid reason: must be at most 200 characters",
                 ));
             }
+        }
+        Ok(())
+    }
+}
+
+/// Super admin password submitted from the kiosk over local IPC. `Debug`
+/// never prints the password.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SuperadminUnlockParams {
+    pub password: String,
+}
+
+impl std::fmt::Debug for SuperadminUnlockParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SuperadminUnlockParams")
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SuperadminUnlockParams {
+    pub fn validate(&self) -> Result<(), IpcError> {
+        if self.password.is_empty() || self.password.chars().count() > 256 {
+            return Err(IpcError::invalid_request(
+                "invalid password: must be 1..=256 characters",
+            ));
+        }
+        if self.password.chars().any(|c| c.is_control()) {
+            return Err(IpcError::invalid_request(
+                "invalid password: must not contain control characters",
+            ));
         }
         Ok(())
     }

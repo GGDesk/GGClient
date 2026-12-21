@@ -318,7 +318,7 @@ fn generate_kiosk_password() -> Result<String, LockdownError> {
         let pick = random[index] as usize % class.len();
         password.push(class[pick] as char);
     }
-    let all = [&UPPER[..], &LOWER[..], &DIGIT[..], &SYMBOL[..]].concat();
+    let all = [UPPER, LOWER, DIGIT, SYMBOL].concat();
     for byte in &random[4..] {
         password.push(all[*byte as usize % all.len()] as char);
     }
@@ -683,10 +683,9 @@ impl WindowsLockdownController {
 #[async_trait]
 impl LockdownController for WindowsLockdownController {
     async fn apply(&self, spec: &ApplyLockdownSpec) -> Result<ApplyLockdownOutcome, LockdownError> {
-        validate_kiosk_exe(&spec.kiosk_exe)
-            .map_err(|message| LockdownError::InvalidKioskExe(message))?;
+        validate_kiosk_exe(&spec.kiosk_exe).map_err(LockdownError::InvalidKioskExe)?;
         let edition = read_edition_id()?;
-        validate_edition(&edition).map_err(|message| LockdownError::UnsupportedEdition(message))?;
+        validate_edition(&edition).map_err(LockdownError::UnsupportedEdition)?;
         let mut actions = Vec::new();
         let mut reboot_required = false;
 

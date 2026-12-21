@@ -3,6 +3,7 @@ import type { Customer, KioskBackend, StaffUnlockResult } from "../lib/types";
 import { describeLoginError, toCommandError } from "../lib/errors";
 import { normalizeCustomer } from "../lib/format";
 import { StaffAccessDialog } from "./StaffAccessDialog";
+import { SuperAdminDialog } from "./SuperAdminDialog";
 import { AlertIcon, ArrowRightIcon, EyeIcon, EyeOffIcon, LockIcon } from "./icons";
 import { Spinner } from "./Spinner";
 
@@ -21,6 +22,7 @@ export function LoginScreen({ backend, notice, onSignedIn, onDismissNotice, onSt
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [staffOpen, setStaffOpen] = useState(false);
+  const [superAdminOpen, setSuperAdminOpen] = useState(false);
   const identifierRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
 
@@ -73,6 +75,18 @@ export function LoginScreen({ backend, notice, onSignedIn, onDismissNotice, onSt
   const handleStaffUnlocked = useCallback(
     (result: StaffUnlockResult) => {
       setStaffOpen(false);
+      onStaffUnlocked(result);
+    },
+    [onStaffUnlocked],
+  );
+
+  const closeSuperAdminDialog = useCallback(() => {
+    setSuperAdminOpen(false);
+  }, []);
+
+  const handleSuperAdminUnlocked = useCallback(
+    (result: StaffUnlockResult) => {
+      setSuperAdminOpen(false);
       onStaffUnlocked(result);
     },
     [onStaffUnlocked],
@@ -175,6 +189,17 @@ export function LoginScreen({ backend, notice, onSignedIn, onDismissNotice, onSt
             )}
           </button>
         </form>
+
+        <div className="login-superadmin-row">
+          <button
+            type="button"
+            className="login-superadmin"
+            onClick={() => setSuperAdminOpen(true)}
+            aria-haspopup="dialog"
+          >
+            Super admin login
+          </button>
+        </div>
       </main>
 
       <button
@@ -190,6 +215,14 @@ export function LoginScreen({ backend, notice, onSignedIn, onDismissNotice, onSt
 
       {staffOpen ? (
         <StaffAccessDialog backend={backend} onClose={closeStaffDialog} onUnlocked={handleStaffUnlocked} />
+      ) : null}
+
+      {superAdminOpen ? (
+        <SuperAdminDialog
+          backend={backend}
+          onClose={closeSuperAdminDialog}
+          onUnlocked={handleSuperAdminUnlocked}
+        />
       ) : null}
     </div>
   );

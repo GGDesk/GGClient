@@ -74,6 +74,10 @@ export interface StaffUnlockResult {
   state: "maintenance_pending";
 }
 
+export interface SuperadminUnlockArgs {
+  password: string;
+}
+
 export interface StaffLockResult {
   state: "relocking";
 }
@@ -174,6 +178,7 @@ export interface KioskBackend {
   setup_set_game_path(args: SetupSetGamePathArgs): Promise<SetupSetGamePathResult>;
   setup_complete(args?: SetupCompleteArgs): Promise<SetupCompleteResult>;
   staffUnlock(args: StaffUnlockArgs): Promise<StaffUnlockResult>;
+  superadminUnlock(args: SuperadminUnlockArgs): Promise<StaffUnlockResult>;
   staffLock(): Promise<StaffLockResult>;
   getLockdownStatus(): Promise<LockdownStatus>;
 }
