@@ -202,8 +202,7 @@ impl IpcHandler for FakeHandler {
     }
 
     async fn check_for_updates(&self) -> Result<CheckForUpdatesResult, IpcError> {
-        self.check_for_updates_calls
-            .fetch_add(1, Ordering::SeqCst);
+        self.check_for_updates_calls.fetch_add(1, Ordering::SeqCst);
         Ok(CheckForUpdatesResult { triggered: true })
     }
 }
@@ -1368,12 +1367,7 @@ async fn check_for_updates_is_kiosk_only_and_requires_literal_empty_params() {
     assert_eq!(ok.result, Some(json!({ "triggered": true })));
     assert_eq!(handler.check_for_updates_calls.load(Ordering::SeqCst), 1);
 
-    for bad in [
-        json!(null),
-        json!([]),
-        json!(""),
-        json!({ "extra": true }),
-    ] {
+    for bad in [json!(null), json!([]), json!(""), json!({ "extra": true })] {
         let resp = call(bad.clone()).await;
         assert!(!resp.ok, "bad params {bad:?} unexpectedly accepted");
         assert_eq!(resp.error.unwrap().code, "invalid_request", "{bad:?}");

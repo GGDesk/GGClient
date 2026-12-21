@@ -745,10 +745,21 @@ can undo lockdown. See the honest limitations list in `docs/ARCHITECTURE.md`
 ### Periodic update loop
 
 - Runs as a third isolated loop alongside heartbeat and sync (`run_agent`).
-- When `auto_update` is true, the first check runs after roughly 60 seconds
-  with the configured symmetric jitter (default ±20% of 60 s, i.e. about
-  48–72 s), then every `update_interval_s` (default 86,400 s; minimum
+- When `auto_update` is true, the first check runs after roughly 10 seconds
+  with the configured symmetric jitter (default ±20% of 10 s, i.e. about
+  8–12 s), then every `update_interval_s` (default 86,400 s; minimum
   3,600 s). Shutdown interrupts both waits promptly.
+- Kiosk launch requests an immediate check through the kiosk-only
+  `check_for_updates` IPC method (`{}` → `{triggered: bool}`). The request
+  only wakes the existing isolated update loop, skipping the remaining
+  initial delay or interval wait, so the same configured source (GitHub
+  latest stable release or custom manifest), HTTPS policy, SHA-256
+  verification, staging and Windows swap/restart apply without blocking the
+  kiosk IPC request. Requests that arrive while a check is already running
+  coalesce into that check; with `auto_update = false` (or no updater wired)
+  it returns `triggered: false` and the loop stays disabled. The kiosk Rust
+  shell calls it at startup with only `agent_unreachable` retried, bounded to
+  20 attempts 3 s apart, and never exposes it to the webview.
 - A failed check/stage/apply is swallowed after structured logging and never
   cancels or delays the heartbeat or sync loops. When `auto_update` is false,
   the loop logs `update.disabled` and returns without checking.
@@ -839,7 +850,8 @@ $env:GGCLIENT_UPDATE_REPO = 'your-fork/GGClient'
 
 # 4. Automatic service update/restart: config/env visible to the service must
 #    enable auto_update (default true) and point at the fake release. Leave
-#    update_interval_s at 3600+; wait for the ~60 s first check. Expect
+#    update_interval_s at 3600+; wait for the ~10 s first check (or launch the
+#    kiosk, which requests an immediate check). Expect
 #    logs\agent.*.jsonl events update.swapped, update.restart_helper_spawned,
 #    update.applied, logs\update-restart.jsonl update.restart_completed, and
 #    the service running the new executable (check Get-Service, file hash/version).

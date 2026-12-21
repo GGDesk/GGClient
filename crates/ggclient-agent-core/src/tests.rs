@@ -616,6 +616,348 @@ impl ServiceRestarter for NoopRestarter {
     }
 }
 
+/// Local custom-manifest server for update-loop wake-up tests. Every request
+/// receives the current version so the updater stops after metadata (no
+/// executable download); each handled request signals a channel.
+fn spawn_current_version_manifest_server(
+    requests: usize,
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let addr_for_server = addr.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            assert_eq!(path, "/manifest.json");
+            let body = format!(
+                r#"{{"version":"{}","exe_url":"http://{addr_for_server}/exe","sha256":"{}"}}"#,
+                env!("CARGO_PKG_VERSION"),
+                "0".repeat(64)
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = tx.send(());
+        }
+    });
+    (format!("http://{addr}/manifest.json"), rx, server)
+}
+
+fn update_loop_runtime(config: Config, updater: Arc<UpdateClient>) -> AgentRuntime {
+    let store = open_store(config.state_dir().as_path());
+    AgentRuntime::new(
+        config,
+        store,
+        None,
+        Arc::new(DevFallbackProtector::new()),
+        Arc::new(FakeClock::new()),
+        Arc::new(FixedJitter::midpoint()),
+        json!({}),
+        Arc::new(RuntimeStatus::new()),
+    )
+    .with_update(updater, Arc::new(NoopRestarter))
+}
+
+#[tokio::test]
+async fn update_trigger_skips_initial_delay_wait() {
+    let dir = tempdir().unwrap();
+    let (manifest_url, mut requests, server) = spawn_current_version_manifest_server(1);
+    let config = test_config(dir.path());
+    let updater =
+        Arc::new(UpdateClient::new(UpdateSource::custom(&manifest_url).unwrap()).unwrap());
+    let runtime = update_loop_runtime(config, Arc::clone(&updater));
+    let trigger = runtime
+        .update_trigger()
+        .expect("auto-update enabled with updater configured");
+    let (controller, signal) = ShutdownController::new();
+    let loop_runtime = runtime.clone();
+    let loop_updater = Arc::clone(&updater);
+    let update_task = tokio::spawn(async move {
+        run_update_loop_with_schedule(
+            &loop_runtime,
+            loop_updater.as_ref(),
+            signal,
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+        )
+        .await;
+    });
+
+    // The loop is waiting in its long initial delay, so no request arrives.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(requests.try_recv().is_err());
+
+    let started = tokio::time::Instant::now();
+    trigger.request();
+    tokio::time::timeout(Duration::from_secs(3), requests.recv())
+        .await
+        .expect("trigger must wake the update loop before the initial delay")
+        .expect("manifest server channel open");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "triggered check must run promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(!trigger.is_pending(), "trigger is cleared for the check");
+
+    controller.shutdown();
+    tokio::time::timeout(Duration::from_secs(3), update_task)
+        .await
+        .expect("update loop stops promptly after trigger")
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn update_loop_shutdown_interrupts_long_initial_wait() {
+    let dir = tempdir().unwrap();
+    let updater = Arc::new(
+        UpdateClient::new(UpdateSource::custom("http://127.0.0.1:1/manifest.json").unwrap())
+            .unwrap(),
+    );
+    let runtime = update_loop_runtime(test_config(dir.path()), Arc::clone(&updater));
+    let (controller, signal) = ShutdownController::new();
+    let loop_updater = Arc::clone(&updater);
+    let update_task = tokio::spawn(async move {
+        run_update_loop_with_schedule(
+            &runtime,
+            loop_updater.as_ref(),
+            signal,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        )
+        .await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !update_task.is_finished(),
+        "loop should still be waiting in its initial delay"
+    );
+
+    let started = tokio::time::Instant::now();
+    controller.shutdown();
+    tokio::time::timeout(Duration::from_secs(3), update_task)
+        .await
+        .expect("update loop stops promptly during initial delay")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown took too long during initial wait: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn update_trigger_wakes_interval_wait() {
+    let dir = tempdir().unwrap();
+    let (manifest_url, mut requests, server) = spawn_current_version_manifest_server(2);
+    let config = test_config(dir.path());
+    let updater =
+        Arc::new(UpdateClient::new(UpdateSource::custom(&manifest_url).unwrap()).unwrap());
+    let runtime = update_loop_runtime(config, Arc::clone(&updater));
+    let trigger = runtime
+        .update_trigger()
+        .expect("auto-update enabled with updater configured");
+    let (controller, signal) = ShutdownController::new();
+    let loop_runtime = runtime.clone();
+    let loop_updater = Arc::clone(&updater);
+    let update_task = tokio::spawn(async move {
+        run_update_loop_with_schedule(
+            &loop_runtime,
+            loop_updater.as_ref(),
+            signal,
+            Duration::from_millis(5),
+            Duration::from_secs(3600),
+        )
+        .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), requests.recv())
+        .await
+        .expect("initial scheduled check must run")
+        .expect("manifest server channel open");
+    // Let the first check finish and enter the 1 h interval wait.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(requests.try_recv().is_err());
+
+    let started = tokio::time::Instant::now();
+    trigger.request();
+    tokio::time::timeout(Duration::from_secs(3), requests.recv())
+        .await
+        .expect("trigger must wake the update loop before the interval elapses")
+        .expect("manifest server channel open");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "triggered interval check must run promptly, took {:?}",
+        started.elapsed()
+    );
+
+    controller.shutdown();
+    tokio::time::timeout(Duration::from_secs(3), update_task)
+        .await
+        .expect("update loop stops promptly after interval trigger")
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn update_trigger_is_shared_only_when_auto_update_is_configured() {
+    let dir = tempdir().unwrap();
+    let updater = Arc::new(
+        UpdateClient::new(UpdateSource::custom("http://127.0.0.1:1/manifest.json").unwrap())
+            .unwrap(),
+    );
+    let enabled = update_loop_runtime(test_config(dir.path()), Arc::clone(&updater));
+    let trigger = enabled
+        .update_trigger()
+        .expect("enabled runtime exposes trigger");
+    trigger.request();
+    assert!(trigger.is_pending());
+    assert!(trigger.take_pending());
+    assert!(!trigger.take_pending());
+
+    let disabled_dir = tempdir().unwrap();
+    let mut disabled_config = test_config(disabled_dir.path());
+    disabled_config.auto_update = false;
+    let disabled = update_loop_runtime(disabled_config, Arc::clone(&updater));
+    assert!(
+        disabled.update_trigger().is_none(),
+        "disabled auto-update must not expose a wake-up handle"
+    );
+
+    let unconfigured_dir = tempdir().unwrap();
+    let no_updater_store = open_store(unconfigured_dir.path());
+    let unconfigured = AgentRuntime::new(
+        test_config(unconfigured_dir.path()),
+        no_updater_store,
+        None,
+        Arc::new(DevFallbackProtector::new()),
+        Arc::new(FakeClock::new()),
+        Arc::new(FixedJitter::midpoint()),
+        json!({}),
+        Arc::new(RuntimeStatus::new()),
+    );
+    assert!(
+        unconfigured.update_trigger().is_none(),
+        "runtime without an updater must not expose a wake-up handle"
+    );
+}
+
+#[tokio::test]
+async fn ipc_check_for_updates_requests_runtime_trigger_only_when_enabled() {
+    use ggclient_ipc::{dispatch_request_async, Response};
+
+    async fn request(handler: &AgentIpcHandler, params: serde_json::Value) -> Response {
+        dispatch_request_async(
+            handler,
+            Request {
+                id: "update".into(),
+                method: "check_for_updates".into(),
+                params,
+            },
+        )
+        .await
+    }
+
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = Arc::new(test_config(dir.path()));
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let updater = Arc::new(
+        UpdateClient::new(UpdateSource::custom("http://127.0.0.1:1/manifest.json").unwrap())
+            .unwrap(),
+    );
+    let runtime = AgentRuntime::new(
+        (*config).clone(),
+        Arc::clone(&store),
+        None,
+        Arc::clone(&protector),
+        Arc::clone(&clock),
+        Arc::new(FixedJitter::midpoint()),
+        json!({}),
+        Arc::new(RuntimeStatus::new()),
+    )
+    .with_update(Arc::clone(&updater), Arc::new(NoopRestarter));
+    let trigger = runtime.update_trigger().expect("configured trigger");
+
+    let handler = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&protector),
+        Arc::new(RuntimeStatus::new()),
+        Arc::clone(&config),
+        Arc::clone(&clock),
+    )
+    .with_update_trigger(Arc::clone(&trigger));
+
+    let resp = request(&handler, json!({})).await;
+    assert!(resp.ok, "{:?}", resp.error);
+    assert_eq!(resp.result, Some(json!({ "triggered": true })));
+    assert!(trigger.is_pending());
+
+    // A kiosk cannot smuggle params through the update trigger.
+    assert!(trigger.take_pending());
+    let bad = request(&handler, json!({ "force": true })).await;
+    assert!(!bad.ok);
+    assert_eq!(bad.error.unwrap().code, "invalid_request");
+    assert!(
+        !trigger.is_pending(),
+        "invalid params must not wake the loop"
+    );
+
+    // Without a shared trigger (for example an unwired handler or a runtime
+    // with updates disabled), the request is a safe no-op.
+    let plain = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&protector),
+        Arc::new(RuntimeStatus::new()),
+        Arc::clone(&config),
+        Arc::clone(&clock),
+    );
+    let resp = request(&plain, json!({})).await;
+    assert!(resp.ok, "{:?}", resp.error);
+    assert_eq!(resp.result, Some(json!({ "triggered": false })));
+
+    let mut disabled_config = test_config(dir.path());
+    disabled_config.auto_update = false;
+    let disabled_handler = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&protector),
+        Arc::new(RuntimeStatus::new()),
+        Arc::new(disabled_config),
+        Arc::clone(&clock),
+    )
+    .with_update_trigger(Arc::clone(&trigger));
+    let resp = request(&disabled_handler, json!({})).await;
+    assert!(resp.ok, "{:?}", resp.error);
+    assert_eq!(resp.result, Some(json!({ "triggered": false })));
+    assert!(
+        !trigger.is_pending(),
+        "disabled auto-update must not wake the loop"
+    );
+}
+
 #[test]
 fn update_initial_delay_is_short_with_jitter() {
     assert_eq!(initial_update_delay(0.0, 0.0), Duration::from_secs(10));

@@ -91,6 +91,7 @@ without crashing; no raw paths, stack traces or OS error details cross IPC.
 | `superadmin_unlock` | `{password}` (`deny_unknown_fields`; object only, arrays rejected) | Same `{authorization_id, staff_name: "Super admin", expires_at, duration_s, state: "maintenance_pending"}` result and maintenance overlay flow as `staff_unlock`, using the single Panel-managed super admin password. Kiosk-channel only |
 | `staff_lock` | `{}` (literal empty object) | `{state: "relocking"}` |
 | `get_lockdown_status` | `{}` (literal empty object) | `{lockdown_state: "inactive"\|"installed"\|"needs_reboot"\|"error", maintenance_state: "idle"\|"authorized"\|"active"\|"relocking", maintenance_expires_at: string\|null, kiosk_user: string\|null}` |
+| `check_for_updates` | `{}` (literal empty object) | `{triggered: bool}`. Non-blocking wake-up for the agent's isolated update loop (kiosk startup calls it once the agent is reachable); `true` when the request woke the loop, `false` when `auto_update` is disabled or no update loop is configured. It returns no update result and never blocks on GitHub. Kiosk-channel only; not a Tauri/webview command |
 
 Not yet implemented (return `unsupported_method`):
 `stop_game`, `get_session`, `start_session`, `end_session`,
@@ -185,6 +186,22 @@ Not yet implemented (return `unsupported_method`):
 
 - Requires provisioning + readable token. Reads the persisted lockdown record
   only; never exposes `kiosk_exe`, `kiosk_sid`, snapshots or errors.
+
+### `check_for_updates`
+
+- Kiosk-channel only and requires a literal `{}` (null, arrays, strings and
+  extra keys are rejected as `invalid_request`); it never accepts an update
+  source, URL, version or force flag.
+- The handler only marks the shared update-loop trigger pending and wakes the
+  loop; it performs no network, filesystem or swap work on the IPC request.
+  `triggered: false` is returned when `auto_update` is disabled or the runtime
+  has no update client/loop wired, so older or disabled agents are a safe
+  no-op. Parameters and results are fixed shapes; no token or path is read.
+- Kiosk startup sends this after launch, retrying only transient
+  `agent_unreachable` failures while the Windows service starts (bounded to
+  20 attempts, 3 s between retries), then stops on success, `triggered: false`,
+  `unsupported_method` (older agent) or any other error. The method is
+  internal to the Tauri Rust shell and is not exposed in `invoke_handler`.
 
 ### First-run setup rules
 

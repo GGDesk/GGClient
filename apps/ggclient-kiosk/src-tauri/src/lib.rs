@@ -260,8 +260,7 @@ fn next_update_trigger_retry_delay(
 ) -> Option<Duration> {
     match result {
         Err(error)
-            if should_retry_update_trigger(error)
-                && attempt + 1 < UPDATE_TRIGGER_MAX_ATTEMPTS =>
+            if should_retry_update_trigger(error) && attempt + 1 < UPDATE_TRIGGER_MAX_ATTEMPTS =>
         {
             Some(UPDATE_TRIGGER_RETRY_INTERVAL)
         }
@@ -1688,6 +1687,55 @@ mod tests {
         assert!(!should_enter_kiosk_mode(false, false));
         assert!(!should_enter_kiosk_mode(true, true));
         assert!(!should_enter_kiosk_mode(false, true));
+    }
+
+    #[test]
+    fn update_trigger_retries_only_transient_unreachable_errors_then_stops() {
+        let unreachable = || CommandError::new("agent_unreachable", "not ready");
+        assert!(should_retry_update_trigger(&unreachable()));
+        for code in [
+            "unsupported_method",
+            "agent_not_ready",
+            "invalid_agent_response",
+            "agent_error",
+            "unauthorized_client",
+        ] {
+            assert!(
+                !should_retry_update_trigger(&CommandError::new(code, "no retry")),
+                "{code} must be final"
+            );
+        }
+
+        // A reachable agent (triggered true/false) is final.
+        assert_eq!(
+            next_update_trigger_retry_delay(0, &Ok(json!({ "triggered": true }))),
+            None
+        );
+        assert_eq!(
+            next_update_trigger_retry_delay(0, &Ok(json!({ "triggered": false }))),
+            None
+        );
+        assert_eq!(
+            next_update_trigger_retry_delay(
+                0,
+                &Err(CommandError::new("unsupported_method", "old"))
+            ),
+            None
+        );
+
+        // Transient transport failures retry on a 3 s delay until the bounded
+        // startup window is exhausted.
+        let retry = next_update_trigger_retry_delay(0, &Err(unreachable()));
+        assert_eq!(retry, Some(UPDATE_TRIGGER_RETRY_INTERVAL));
+        assert_eq!(retry, Some(Duration::from_secs(3)));
+        assert_eq!(
+            next_update_trigger_retry_delay(UPDATE_TRIGGER_MAX_ATTEMPTS - 2, &Err(unreachable())),
+            Some(UPDATE_TRIGGER_RETRY_INTERVAL)
+        );
+        assert_eq!(
+            next_update_trigger_retry_delay(UPDATE_TRIGGER_MAX_ATTEMPTS - 1, &Err(unreachable())),
+            None
+        );
     }
 
     #[test]

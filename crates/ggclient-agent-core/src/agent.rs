@@ -738,7 +738,11 @@ pub async fn run_sync_loop(runtime: &AgentRuntime, mut shutdown: ShutdownSignal)
 /// Initial delay before the first automatic update check: about 10 seconds
 /// with the configured symmetric jitter, so startup/launch picks up updates quickly.
 pub fn initial_update_delay(jitter_fraction: f64, unit: f64) -> Duration {
-    apply_jitter(Duration::from_secs(10), jitter_fraction, unit)
+    apply_jitter(
+        Duration::from_secs(INITIAL_UPDATE_DELAY_S),
+        jitter_fraction,
+        unit,
+    )
 }
 
 /// Isolated periodic update loop. It waits for the jittered initial delay (or
