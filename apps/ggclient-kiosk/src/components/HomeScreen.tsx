@@ -172,7 +172,7 @@ export function HomeScreen({
         showToast({
           tone: "success",
           title: `${game.name} is starting.`,
-          detail: "Have fun — your session is running on this station.",
+          detail: "The game is opening on this station.",
         });
       } catch (raw) {
         const error = toCommandError(raw);

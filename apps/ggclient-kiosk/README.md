@@ -41,7 +41,7 @@ The webview never gets a generic IPC passthrough. Only these six commands are re
 | `refresh_customer` | none | `GET {API_BASE}/auth/customer/me` with `Authorization: Bearer <token>`. Returns `{ customer }`; a `401` clears the token and returns a typed error (`unauthorized` from the API envelope or fallback `session_expired`). |
 | `get_agent_status` | none | Sends agent IPC method `get_status` with literal `{}` params. Maps the agent status (`pc_name`, `pc_status`) to `{ station_name, status }`, where status is normalized to `available`, `occupied`, `offline`, `maintenance` (or `unknown` when the agent reports none/unrecognised). |
 | `list_games` | none | Sends agent IPC method `list_games` with literal `{}` params. Returns `{ games: [{ game_id, installation_id, name, artwork_url, description, enabled, health }] }`; `health` is one of `unknown`, `valid`, `missing`, `invalid_path`. |
-| `launch_game` | `{ game_id, installation_id }` | Validates both IDs in Rust (non-empty, length-bounded, no `/`, `\`, `..` or control characters) and sends agent IPC method `launch_game` with only those two IDs. Returns the agent result or the agent's typed error. The current Phase 1 agent answers `unsupported_method`; the UI shows “Launching isn't available on this station yet.” |
+| `launch_game` | `{ game_id, installation_id }` | Validates both IDs in Rust (non-empty, length-bounded, no `/`, `\`, `..` or control characters) and sends agent IPC method `launch_game` with only those two IDs. The agent revalidates the cached assignment and the game files on disk, then launches the approved game detached, returning `{ launched: true, game_id }`. Failures come back as typed `{ code, message }` errors: `game_not_found`, `installation_not_found`, `game_disabled`, `game_not_installed`, `launch_failed`, `agent_not_ready`, `agent_unreachable` or `invalid_request`. Older agents may still answer `unsupported_method`, which the UI shows as “Launching isn't available on this station yet.” |
 
 `customer` has the shape:
 
@@ -118,8 +118,9 @@ Performed locally on Linux on 2026-12-21:
 
 Not verified / still open:
 
-- Real native Tauri build, launch and installer packaging (NSIS/MSI, real `.ico` resource embedding) on Windows and Linux.
-- Real end-to-end login/refresh against the live API, and token persistence/expiry over time.
-- Real agent IPC over the Windows named pipe and Unix socket (including `list_games` health values and `launch_game` responses); only the transport-compile and mapped-contract paths are covered statically.
+- Native Tauri build, runtime, linking and installer packaging (NSIS/MSI, real `.ico` resource embedding) on Windows and Linux.
+- Real API login/refresh end to end against the live API, including token expiry over time.
+- Real agent IPC end to end over the Windows named pipe and Unix socket, including `list_games` health values and `launch_game` success and typed-error responses. Only transport compilation and the mapped-contract paths are covered statically; the launch feedback copy is covered in preview only for `preview_mode` and by code inspection for the other error codes.
+- Windows service interactive-session launching: the agent starts the approved game detached in the station's interactive session, but that flow has not been exercised from this host.
 - Remote artwork loading under the production CSP, and visual rendering in WebView2/WebKitGTK. Browser verification used headless Chromium.
 - Automated unit/component/E2E tests are not included; verification was manual smoke testing plus the checks above.

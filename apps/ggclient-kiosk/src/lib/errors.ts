@@ -76,11 +76,20 @@ export function describeLaunchError(error: CommandError, game: Game): LaunchFeed
         title: "This station isn't ready to launch games yet.",
         detail: "Ask staff to finish setting up the station agent.",
       };
+    case "game_disabled":
+      return {
+        title: "This game is turned off at this station.",
+        detail: "Ask staff if you'd like to play it.",
+      };
+    case "launch_failed":
+      return {
+        title: `${game.name} couldn't start.`,
+        detail: "Ask staff to check the game installation, then try again.",
+      };
     case "invalid_request":
     case "invalid_game":
     case "game_not_found":
     case "installation_not_found":
-    case "game_disabled":
     case "game_not_installed":
       return {
         title: `We couldn't start ${game.name}.`,
