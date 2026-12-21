@@ -17,6 +17,8 @@ pub enum CoreError {
     Instance(String),
     #[error("agent is not provisioned")]
     NotProvisioned,
+    #[error("lockdown error: {0}")]
+    Lockdown(#[from] crate::lockdown::LockdownError),
     #[error("internal error: {0}")]
     Internal(String),
 }

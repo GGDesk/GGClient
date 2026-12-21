@@ -1,8 +1,12 @@
 # GGClient Local State — SQLite schema, recovery and offline design
 
-Store: `rusqlite` (bundled SQLite), WAL journal mode, `foreign_keys = ON`, `busy_timeout = 5000`. File: `%ProgramData%\GGClient\agent.db` (dev override via config/env for tests). Migrations: `PRAGMA user_version` 0 → N applied in one transaction at startup; each migration is a Rust function in `ggclient-agent-storage`. No plaintext secrets ever in this database.
+Store: `rusqlite` (bundled SQLite), WAL journal mode, `foreign_keys = ON`, `busy_timeout = 5000`. File: `%ProgramData%\GGClient\agent.db` (dev override via config/env for tests). Migrations: `PRAGMA user_version` 0 → N applied in one transaction at startup; each migration is a Rust function in `ggclient-agent-storage`. Current schema version is **2**. No plaintext secrets (device token, kiosk or staff passwords) ever in this database.
 
-## Schema (v1)
+## Schema (v2)
+
+v2 adds the lockdown/maintenance tables below. Existing v1 databases upgrade
+in place (migration `1 → 2` creates the new table and preserves all existing
+rows; covered by `v1_database_upgrades_to_v2_preserving_data`).
 
 | Table | Purpose / key columns |
 |---|---|
@@ -15,11 +19,81 @@ Store: `rusqlite` (bundled SQLite), WAL journal mode, `foreign_keys = ON`, `busy
 | `command_outbox` | PK `command_id` FK: `success`, `result_json`, `ack_attempts`, `last_ack_at`, `acked_at` (null until server confirms) |
 | `local_sessions` | PK `session_id`: `customer_id`, `pc_id`, `reserved_seconds`, `server_started_at`, `server_expires_at`, `state` (`active\|ending\|ended\|expired`), `allowance_anchor_server_time`, `anchor_monotonic_ms` — populated in Phase 3/5; table exists in v1 so recovery logic is exercised early |
 | `offline_events` | queued outbound events awaiting reconciliation (Phase 5): `id` PK, `event_type`, `payload_json`, `idempotency_key` UNIQUE, `created_local_at`, `sent_at` |
-| `journal` | autoincrement `id`, `event_type`, `entity_id`, `details_json` (no secrets/paths beyond IDs), `created_at` — local operational audit trail; server `audit_logs` remain authoritative for staff actions |
+| `journal` | autoincrement `id`, `event_type`, `entity_id`, `details_json` (no secrets; no passwords/emails), `created_at` — local operational audit trail; server `audit_logs` remain authoritative for staff actions |
+| `lockdown_state` | single row (`singleton = 1`) storing kiosk lockdown + maintenance state as typed columns plus JSON snapshots — see below |
+
+### `lockdown_state` (v2)
+
+| Column | Meaning |
+|---|---|
+| `installed` | `1` when kiosk lockdown is installed on this PC |
+| `lockdown_state` | `inactive`, `installed`, `needs_reboot`, or `error` |
+| `kiosk_user`, `kiosk_sid`, `kiosk_exe` | kiosk account name (`GGKiosk`), resolved SID and absolute kiosk executable path |
+| `maintenance_duration_s` | authorized staff maintenance window in seconds (`300..3600`, default `900`) |
+| `policy_snapshot_json` | JSON snapshot of policy registry values captured before lockdown (`{version, entries:[{path,name,present,value,kind}]}`) for restore on removal |
+| `keyboard_filter_snapshot_json` | JSON snapshot of WEKF settings/predefined/custom rules before lockdown (`{filter_enabled, predefined:[{id,enabled}], custom:[{id,enabled}]}`) |
+| `reboot_required` | whether a reboot is needed for applied lockdown settings to take effect |
+| `maintenance_state` | `idle`, `authorized`, `active`, or `relocking` |
+| `maintenance_authorization_id` | API-issued authorization UUID for the current window |
+| `maintenance_staff_user_id`, `maintenance_staff_name` | API-returned staff identity for the audit record (no email/password) |
+| `maintenance_expires_at`, `maintenance_started_at` | RFC 3339 UTC timestamps (server-provided expiry, local start time) |
+| `maintenance_reason` | optional staff-entered reason (trimmed, max 200 chars), shown locally only; never written to journal details/logs |
+| `keyboard_filter_pending` | `1` when WEKF rules could not be applied before a required reboot |
+| `last_applied_at`, `last_applied_actions_json` | last apply/remove/relock timestamp and sanitized action labels |
+| `last_error` | sanitized last lockdown/maintenance error (no OS secrets/arguments) |
+| `updated_at` | last mutation timestamp |
+
+### Secrets policy for lockdown/maintenance state
+
+- The `GGKiosk` local-account password is generated from the OS RNG
+  (`BCryptGenRandom`) at apply time, passed only to the local account API and
+  the LSA `DefaultPassword` secret (used by Winlogon autologon), and zeroized.
+  It is **never** persisted in SQLite, the token file, config, logs, journal or
+  PowerShell arguments.
+- Staff passwords are never stored, journaled, logged or audited; only the
+  staff user id/name, authorization id, expiry, duration, and optional reason
+  are kept. The device token remains in the DPAPI-protected token file only.
+- Lockdown apply snapshots capture existing registry/WEKF configuration values
+  (not credentials). Shell Launcher XML and PowerShell scripts that carry the
+  kiosk path are passed via `-EncodedCommand`; scripts never contain passwords.
+
+### Maintenance state machine
+
+`idle` → (`staff_unlock` API success) → `authorized` (response returned to
+kiosk) → (worker disables autologon + logs off kiosk sessions) → `active` →
+(`staff_lock`, admin `end_maintenance`, expiry tick, or startup reconciliation)
+→ `relocking` → (controller restores autologon, logs off non-kiosk sessions,
+schedules one reboot, marker cleared) → `idle`.
+
+- The expiry loop runs every ~5 s and atomically flips `authorized|active` to
+  `relocking` before acting so concurrent ticks cannot double-fire.
+- Startup reconciliation: valid unexpired maintenance is kept active and
+  autologon stays off; expired maintenance or an interrupted `relocking` state
+  clears the marker **before** scheduling the reboot, so the next boot sees
+  `idle` and never loops. Pending keyboard filter rules are re-applied and
+  `keyboard_filter_pending` resets.
+- Admin `lockdown_apply`/`lockdown_remove` are refused (`maintenance_active`)
+  while maintenance is not idle.
+
+### Local audit/journal events
+
+| Event | When | Details (no secrets) |
+|---|---|---|
+| `lockdown.applied` | admin apply succeeds | state, reboot_required, kiosk_user, maintenance_duration_s, actions, keyboard_filter_pending |
+| `lockdown.apply_failed` | controller apply fails | category |
+| `lockdown.removed` | admin remove succeeds | reboot_required, actions |
+| `lockdown.remove_failed` | controller remove fails | category |
+| `lockdown.keyboard_filter_reapplied` | startup re-applied pending WEKF rules | action_count |
+| `maintenance.unlock_requested` | staff unlock authorized by API | authorization_id, staff_name, expires_at, duration_s |
+| `maintenance.denied` | API rejected/failed or state conflict | category (reason category only) |
+| `maintenance.started` | autologon off + kiosk logoff done (or startup kept active) | authorization_id, staff_name, expires_at, actions / source |
+| `maintenance.relocked` | manual lock / admin end / interrupted-relock recovery | authorization_id, reason |
+| `maintenance.expired` | expiry tick or startup detection | authorization_id, reason |
+| `maintenance.failed` | controller maintenance/relock failure | authorization_id, category, phase |
 
 ## Recovery model
 
-Startup order: acquire single-instance mutex → open DB (WAL recovery automatic) → run migrations → load provisioning/snapshot → reconcile outbox (commands executed but unacked are re-acked before any new execution) → resume heartbeat/sync loops with backoff seeded from persisted `consecutive_failures`.
+Startup order: acquire single-instance mutex → open DB (WAL recovery automatic) → run migrations → load provisioning/snapshot → reconcile outbox (commands executed but unacked are re-acked before any new execution) → reconcile lockdown/maintenance state (valid maintenance stays active; expired/interrupted maintenance clears its marker before one relock; pending keyboard filter rules re-applied) → resume heartbeat/sync and maintenance expiry loops with backoff seeded from persisted `consecutive_failures`.
 
 | Failure | Behaviour |
 |---|---|

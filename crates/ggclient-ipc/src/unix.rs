@@ -11,8 +11,9 @@ use serde_json::Value;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::{
-    client_handshake, client_roundtrip, serve_session, IpcError, IpcHandler, IpcTransportError,
-    JournalSink, Response, ShutdownSignal, DEFAULT_REQUEST_TIMEOUT,
+    client_handshake_as, client_roundtrip, serve_session, IpcError, IpcHandler, IpcTransportError,
+    JournalSink, Response, ShutdownSignal, CLIENT_KIND_ADMIN, CLIENT_KIND_KIOSK,
+    DEFAULT_REQUEST_TIMEOUT,
 };
 
 pub fn verify_peer_uid(expected_uid: u32, actual_uid: u32) -> Result<(), IpcError> {
@@ -136,24 +137,47 @@ impl UnixIpcClient {
         Self { path: path.into() }
     }
 
-    /// Connects, performs the handshake, sends one request and reads one response.
+    /// Connects as the kiosk client, performs the handshake, sends one request
+    /// and reads one response.
     pub async fn request(
         &self,
         method: &str,
         params: Value,
         timeout: std::time::Duration,
     ) -> Result<Response, IpcTransportError> {
+        self.request_as(method, params, timeout, CLIENT_KIND_KIOSK)
+            .await
+    }
+
+    /// Connects with an explicit `client_kind` (`kiosk` or `admin`).
+    pub async fn request_as(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+        client_kind: &str,
+    ) -> Result<Response, IpcTransportError> {
         let stream = tokio::time::timeout(timeout, UnixStream::connect(&self.path))
             .await
             .map_err(|_| IpcTransportError::Timeout)??;
         let (mut reader, mut writer) = stream.into_split();
         let result = tokio::time::timeout(timeout, async {
-            let _welcome = client_handshake(&mut reader, &mut writer).await?;
+            let _welcome = client_handshake_as(&mut reader, &mut writer, client_kind).await?;
             client_roundtrip(&mut reader, &mut writer, method, params, timeout).await
         })
         .await
         .map_err(|_| IpcTransportError::Timeout)??;
         Ok(result)
+    }
+
+    pub async fn admin_request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Response, IpcTransportError> {
+        self.request_as(method, params, timeout, CLIENT_KIND_ADMIN)
+            .await
     }
 
     pub async fn ping(&self) -> Result<Response, IpcTransportError> {

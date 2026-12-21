@@ -1,8 +1,11 @@
+use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::{
-    EmptyParams, GetStatusResult, IpcError, LaunchGameParams, LaunchGameResult, ListGamesResult,
-    PingResult, Request, Response, AGENT_VERSION,
+    EmptyParams, EndMaintenanceResult, GetLockdownStatusResult, GetStatusResult, IpcError,
+    LaunchGameParams, LaunchGameResult, ListGamesResult, LockdownApplyParams, LockdownApplyResult,
+    LockdownRemoveResult, LockdownStatusResult, PingResult, Request, Response, StaffLockResult,
+    StaffUnlockParams, StaffUnlockResult, AGENT_VERSION, CLIENT_KIND_ADMIN, CLIENT_KIND_KIOSK,
 };
 
 /// Local audit sink for IPC handshakes/requests. Never receives secrets.
@@ -40,24 +43,73 @@ impl JournalSink for MemoryJournal {
     }
 }
 
-/// Agent status surface exposed over IPC. Only explicitly listed methods can
-/// be dispatched; future methods must be added here.
+/// Agent IPC surface. Only explicitly listed methods can be dispatched.
+/// Kiosk methods are implemented by the kiosk handler and admin methods by the
+/// admin handler; each handler identifies its pipe kind so a peer cannot call
+/// the other pipe's methods. Default implementations reject with
+/// `unsupported_method` so older handlers stay source-compatible.
+#[async_trait]
 pub trait IpcHandler: Send + Sync {
+    /// Expected client kind for the handshake (`kiosk` or `admin`).
+    fn client_kind(&self) -> &'static str {
+        CLIENT_KIND_KIOSK
+    }
+
     fn agent_version(&self) -> String {
         AGENT_VERSION.to_string()
     }
 
     fn ping(&self) -> PingResult;
 
-    fn get_status(&self) -> Result<GetStatusResult, IpcError>;
+    fn get_status(&self) -> Result<GetStatusResult, IpcError> {
+        Err(IpcError::unsupported_method("get_status"))
+    }
 
     /// Returns the agent's cached game assignments from its last server
     /// snapshot. Must never include paths, launch arguments or working dirs.
-    fn list_games(&self) -> Result<ListGamesResult, IpcError>;
+    fn list_games(&self) -> Result<ListGamesResult, IpcError> {
+        Err(IpcError::unsupported_method("list_games"))
+    }
 
     /// Launches one assignment previously exposed by `list_games`. Callers
     /// supply identifiers only; the agent validates paths locally.
-    fn launch_game(&self, params: &LaunchGameParams) -> Result<LaunchGameResult, IpcError>;
+    fn launch_game(&self, _params: &LaunchGameParams) -> Result<LaunchGameResult, IpcError> {
+        Err(IpcError::unsupported_method("launch_game"))
+    }
+
+    async fn staff_unlock(
+        &self,
+        _params: &StaffUnlockParams,
+    ) -> Result<StaffUnlockResult, IpcError> {
+        Err(IpcError::unsupported_method("staff_unlock"))
+    }
+
+    async fn staff_lock(&self) -> Result<StaffLockResult, IpcError> {
+        Err(IpcError::unsupported_method("staff_lock"))
+    }
+
+    async fn get_lockdown_status(&self) -> Result<GetLockdownStatusResult, IpcError> {
+        Err(IpcError::unsupported_method("get_lockdown_status"))
+    }
+
+    async fn lockdown_status(&self) -> Result<LockdownStatusResult, IpcError> {
+        Err(IpcError::unsupported_method("lockdown_status"))
+    }
+
+    async fn lockdown_apply(
+        &self,
+        _params: &LockdownApplyParams,
+    ) -> Result<LockdownApplyResult, IpcError> {
+        Err(IpcError::unsupported_method("lockdown_apply"))
+    }
+
+    async fn lockdown_remove(&self) -> Result<LockdownRemoveResult, IpcError> {
+        Err(IpcError::unsupported_method("lockdown_remove"))
+    }
+
+    async fn end_maintenance(&self) -> Result<EndMaintenanceResult, IpcError> {
+        Err(IpcError::unsupported_method("end_maintenance"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +118,13 @@ pub enum MethodKind {
     GetStatus,
     ListGames,
     LaunchGame,
+    StaffUnlock,
+    StaffLock,
+    GetLockdownStatus,
+    LockdownStatus,
+    LockdownApply,
+    LockdownRemove,
+    EndMaintenance,
 }
 
 impl MethodKind {
@@ -75,7 +134,32 @@ impl MethodKind {
             "get_status" => Ok(MethodKind::GetStatus),
             "list_games" => Ok(MethodKind::ListGames),
             "launch_game" => Ok(MethodKind::LaunchGame),
+            "staff_unlock" => Ok(MethodKind::StaffUnlock),
+            "staff_lock" => Ok(MethodKind::StaffLock),
+            "get_lockdown_status" => Ok(MethodKind::GetLockdownStatus),
+            "lockdown_status" => Ok(MethodKind::LockdownStatus),
+            "lockdown_apply" => Ok(MethodKind::LockdownApply),
+            "lockdown_remove" => Ok(MethodKind::LockdownRemove),
+            "end_maintenance" => Ok(MethodKind::EndMaintenance),
             other => Err(IpcError::unsupported_method(other)),
+        }
+    }
+
+    /// Returns the only client kind allowed to call this method, or `None` for
+    /// shared utility methods such as `ping`.
+    pub fn required_client_kind(self) -> Option<&'static str> {
+        match self {
+            MethodKind::Ping => None,
+            MethodKind::GetStatus
+            | MethodKind::ListGames
+            | MethodKind::LaunchGame
+            | MethodKind::StaffUnlock
+            | MethodKind::StaffLock
+            | MethodKind::GetLockdownStatus => Some(CLIENT_KIND_KIOSK),
+            MethodKind::LockdownStatus
+            | MethodKind::LockdownApply
+            | MethodKind::LockdownRemove
+            | MethodKind::EndMaintenance => Some(CLIENT_KIND_ADMIN),
         }
     }
 }
@@ -108,6 +192,36 @@ fn parse_launch_game_params(params: &Value, method: &str) -> Result<LaunchGamePa
     Ok(parsed)
 }
 
+fn parse_staff_unlock_params(params: &Value, method: &str) -> Result<StaffUnlockParams, IpcError> {
+    let parsed: StaffUnlockParams = serde_json::from_value(params.clone())
+        .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
+    parsed.validate()?;
+    Ok(parsed)
+}
+
+fn parse_lockdown_apply_params(
+    params: &Value,
+    method: &str,
+) -> Result<LockdownApplyParams, IpcError> {
+    let parsed: LockdownApplyParams = serde_json::from_value(params.clone())
+        .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
+    parsed.validate()?;
+    Ok(parsed)
+}
+
+fn encode_result<T: serde::Serialize>(id: String, method: &str, result: &T) -> Response {
+    match serde_json::to_value(result) {
+        Ok(value) => Response::success(id, value),
+        Err(e) => Response::error(
+            id,
+            IpcError::new(
+                "invalid_request",
+                format!("failed to encode {method} result: {e}"),
+            ),
+        ),
+    }
+}
+
 /// Dispatches an already-parsed request; unknown methods never execute.
 pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
     let id = req.id.clone();
@@ -115,38 +229,34 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
         Ok(kind) => kind,
         Err(err) => return Response::error(id, err),
     };
+    if let Some(required) = kind.required_client_kind() {
+        let actual = handler.client_kind();
+        if actual != required {
+            return Response::error(
+                id,
+                IpcError::new(
+                    "unsupported_method",
+                    format!(
+                        "Method '{}' is not supported on the {actual} channel",
+                        req.method
+                    ),
+                ),
+            );
+        }
+    }
     match kind {
         MethodKind::Ping => {
             if let Err(err) = parse_empty_params(&req.params, &req.method) {
                 return Response::error(id, err);
             }
-            let result = handler.ping();
-            match serde_json::to_value(result) {
-                Ok(value) => Response::success(id, value),
-                Err(e) => Response::error(
-                    id,
-                    IpcError::new(
-                        "invalid_request",
-                        format!("failed to encode ping result: {e}"),
-                    ),
-                ),
-            }
+            encode_result(id, &req.method, &handler.ping())
         }
         MethodKind::GetStatus => {
             if let Err(err) = parse_empty_params(&req.params, &req.method) {
                 return Response::error(id, err);
             }
             match handler.get_status() {
-                Ok(status) => match serde_json::to_value(status) {
-                    Ok(value) => Response::success(id, value),
-                    Err(e) => Response::error(
-                        id,
-                        IpcError::new(
-                            "invalid_request",
-                            format!("failed to encode status result: {e}"),
-                        ),
-                    ),
-                },
+                Ok(status) => encode_result(id, &req.method, &status),
                 Err(err) => Response::error(id, err),
             }
         }
@@ -155,16 +265,7 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
                 return Response::error(id, err);
             }
             match handler.list_games() {
-                Ok(result) => match serde_json::to_value(result) {
-                    Ok(value) => Response::success(id, value),
-                    Err(e) => Response::error(
-                        id,
-                        IpcError::new(
-                            "invalid_request",
-                            format!("failed to encode list_games result: {e}"),
-                        ),
-                    ),
-                },
+                Ok(result) => encode_result(id, &req.method, &result),
                 Err(err) => Response::error(id, err),
             }
         }
@@ -174,20 +275,142 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
                 Err(err) => return Response::error(id, err),
             };
             match handler.launch_game(&params) {
-                Ok(result) => match serde_json::to_value(result) {
-                    Ok(value) => Response::success(id, value),
-                    Err(e) => Response::error(
-                        id,
-                        IpcError::new(
-                            "invalid_request",
-                            format!("failed to encode launch_game result: {e}"),
-                        ),
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::StaffUnlock
+        | MethodKind::StaffLock
+        | MethodKind::GetLockdownStatus
+        | MethodKind::LockdownStatus
+        | MethodKind::LockdownApply
+        | MethodKind::LockdownRemove
+        | MethodKind::EndMaintenance => Response::error(
+            id,
+            IpcError::new(
+                "invalid_request",
+                "this method requires asynchronous dispatch",
+            ),
+        ),
+    }
+}
+
+/// Async dispatcher used by every IPC session (Unix socket and Windows pipe).
+pub async fn dispatch_request_async(handler: &dyn IpcHandler, req: Request) -> Response {
+    let id = req.id.clone();
+    let kind = match MethodKind::parse(&req.method) {
+        Ok(kind) => kind,
+        Err(err) => return Response::error(id, err),
+    };
+    if let Some(required) = kind.required_client_kind() {
+        let actual = handler.client_kind();
+        if actual != required {
+            return Response::error(
+                id,
+                IpcError::new(
+                    "unsupported_method",
+                    format!(
+                        "Method '{}' is not supported on the {actual} channel",
+                        req.method
                     ),
-                },
+                ),
+            );
+        }
+    }
+    match kind {
+        MethodKind::Ping
+        | MethodKind::GetStatus
+        | MethodKind::ListGames
+        | MethodKind::LaunchGame => dispatch_request(handler, req),
+        MethodKind::StaffUnlock => {
+            let params = match parse_staff_unlock_params(&req.params, &req.method) {
+                Ok(params) => params,
+                Err(err) => return Response::error(id, err),
+            };
+            match handler.staff_unlock(&params).await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::StaffLock => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.staff_lock().await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::GetLockdownStatus => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.get_lockdown_status().await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::LockdownStatus => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.lockdown_status().await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::LockdownApply => {
+            let params = match parse_lockdown_apply_params(&req.params, &req.method) {
+                Ok(params) => params,
+                Err(err) => return Response::error(id, err),
+            };
+            match handler.lockdown_apply(&params).await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::LockdownRemove => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.lockdown_remove().await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::EndMaintenance => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.end_maintenance().await {
+                Ok(result) => encode_result(id, &req.method, &result),
                 Err(err) => Response::error(id, err),
             }
         }
     }
+}
+
+/// Async request-frame parser + dispatcher used by session loops.
+pub async fn handle_request_value_async(handler: &dyn IpcHandler, value: Value) -> Response {
+    let fallback_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let req: Request = match serde_json::from_value(value) {
+        Ok(req) => req,
+        Err(e) => return Response::error(fallback_id, IpcError::invalid_request(e.to_string())),
+    };
+    if req.id.trim().is_empty() {
+        return Response::error("", IpcError::invalid_request("id must not be empty"));
+    }
+    if req.method.trim().is_empty() {
+        return Response::error(
+            req.id,
+            IpcError::invalid_request("method must not be empty"),
+        );
+    }
+    dispatch_request_async(handler, req).await
 }
 
 /// Parses a raw JSON request frame and dispatches it. Malformed frames return

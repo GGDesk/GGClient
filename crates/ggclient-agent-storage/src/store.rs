@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, V1_SCHEMA};
+use crate::migrations::{CURRENT_SCHEMA_VERSION, V1_SCHEMA, V2_SCHEMA};
 use crate::protector::SecretProtector;
 
 pub const DB_FILENAME: &str = "agent.db";
@@ -163,6 +163,71 @@ pub struct JournalRecord {
     pub created_at: String,
 }
 
+/// Persisted lockdown/maintenance state (schema v2). This record deliberately
+/// has no password, email or token fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockdownRecord {
+    pub installed: bool,
+    pub lockdown_state: String,
+    pub kiosk_user: Option<String>,
+    pub kiosk_sid: Option<String>,
+    pub kiosk_exe: Option<String>,
+    pub maintenance_duration_s: Option<u32>,
+    pub policy_snapshot_json: Option<String>,
+    pub keyboard_filter_snapshot_json: Option<String>,
+    pub reboot_required: bool,
+    pub maintenance_state: String,
+    pub maintenance_authorization_id: Option<String>,
+    pub maintenance_staff_user_id: Option<String>,
+    pub maintenance_staff_name: Option<String>,
+    pub maintenance_expires_at: Option<String>,
+    pub maintenance_started_at: Option<String>,
+    pub maintenance_reason: Option<String>,
+    pub keyboard_filter_pending: bool,
+    pub last_applied_at: Option<String>,
+    pub last_applied_actions_json: Option<String>,
+    pub last_error: Option<String>,
+    pub updated_at: String,
+}
+
+impl LockdownRecord {
+    pub fn inactive(updated_at: &str) -> Self {
+        Self {
+            installed: false,
+            lockdown_state: "inactive".into(),
+            kiosk_user: None,
+            kiosk_sid: None,
+            kiosk_exe: None,
+            maintenance_duration_s: None,
+            policy_snapshot_json: None,
+            keyboard_filter_snapshot_json: None,
+            reboot_required: false,
+            maintenance_state: "idle".into(),
+            maintenance_authorization_id: None,
+            maintenance_staff_user_id: None,
+            maintenance_staff_name: None,
+            maintenance_expires_at: None,
+            maintenance_started_at: None,
+            maintenance_reason: None,
+            keyboard_filter_pending: false,
+            last_applied_at: None,
+            last_applied_actions_json: None,
+            last_error: None,
+            updated_at: updated_at.to_string(),
+        }
+    }
+
+    pub fn clear_maintenance(&mut self) {
+        self.maintenance_state = "idle".into();
+        self.maintenance_authorization_id = None;
+        self.maintenance_staff_user_id = None;
+        self.maintenance_staff_name = None;
+        self.maintenance_expires_at = None;
+        self.maintenance_started_at = None;
+        self.maintenance_reason = None;
+    }
+}
+
 /// Splits a provisioning table row into plain fields plus token metadata.
 fn token_fingerprint(token: &[u8]) -> String {
     let digest = Sha256::digest(token);
@@ -304,6 +369,13 @@ impl StateStore {
             let tx = conn.transaction()?;
             tx.execute_batch(V1_SCHEMA)?;
             tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 2 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(V2_SCHEMA)?;
+            tx.pragma_update(None, "user_version", 2)?;
             tx.commit()?;
         }
         Ok(())
@@ -939,6 +1011,128 @@ impl StateStore {
         }
         Ok(out)
     }
+
+    // ---- Lockdown / maintenance state (schema v2) ----
+
+    pub fn lockdown_state(&self) -> Result<Option<LockdownRecord>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT installed, lockdown_state, kiosk_user, kiosk_sid, kiosk_exe,
+                        maintenance_duration_s, policy_snapshot_json,
+                        keyboard_filter_snapshot_json, reboot_required, maintenance_state,
+                        maintenance_authorization_id, maintenance_staff_user_id,
+                        maintenance_staff_name, maintenance_expires_at,
+                        maintenance_started_at, maintenance_reason, keyboard_filter_pending,
+                        last_applied_at, last_applied_actions_json, last_error, updated_at
+                 FROM lockdown_state WHERE singleton = 1",
+                [],
+                |r| {
+                    Ok(LockdownRecord {
+                        installed: r.get::<_, i64>(0)? != 0,
+                        lockdown_state: r.get(1)?,
+                        kiosk_user: r.get(2)?,
+                        kiosk_sid: r.get(3)?,
+                        kiosk_exe: r.get(4)?,
+                        maintenance_duration_s: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+                        policy_snapshot_json: r.get(6)?,
+                        keyboard_filter_snapshot_json: r.get(7)?,
+                        reboot_required: r.get::<_, i64>(8)? != 0,
+                        maintenance_state: r.get(9)?,
+                        maintenance_authorization_id: r.get(10)?,
+                        maintenance_staff_user_id: r.get(11)?,
+                        maintenance_staff_name: r.get(12)?,
+                        maintenance_expires_at: r.get(13)?,
+                        maintenance_started_at: r.get(14)?,
+                        maintenance_reason: r.get(15)?,
+                        keyboard_filter_pending: r.get::<_, i64>(16)? != 0,
+                        last_applied_at: r.get(17)?,
+                        last_applied_actions_json: r.get(18)?,
+                        last_error: r.get(19)?,
+                        updated_at: r.get(20)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn save_lockdown_state(&mut self, record: &LockdownRecord) -> Result<(), StorageError> {
+        if !matches!(
+            record.lockdown_state.as_str(),
+            "inactive" | "installed" | "needs_reboot" | "error"
+        ) {
+            return Err(StorageError::InvalidInput(format!(
+                "unsupported lockdown state '{}'",
+                record.lockdown_state
+            )));
+        }
+        if !matches!(
+            record.maintenance_state.as_str(),
+            "idle" | "authorized" | "active" | "relocking"
+        ) {
+            return Err(StorageError::InvalidInput(format!(
+                "unsupported maintenance state '{}'",
+                record.maintenance_state
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO lockdown_state (
+                singleton, installed, lockdown_state, kiosk_user, kiosk_sid, kiosk_exe,
+                maintenance_duration_s, policy_snapshot_json, keyboard_filter_snapshot_json,
+                reboot_required, maintenance_state, maintenance_authorization_id,
+                maintenance_staff_user_id, maintenance_staff_name, maintenance_expires_at,
+                maintenance_started_at, maintenance_reason, keyboard_filter_pending,
+                last_applied_at, last_applied_actions_json, last_error, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                       ?16, ?17, ?18, ?19, ?20, ?21)
+             ON CONFLICT(singleton) DO UPDATE SET
+                installed = excluded.installed,
+                lockdown_state = excluded.lockdown_state,
+                kiosk_user = excluded.kiosk_user,
+                kiosk_sid = excluded.kiosk_sid,
+                kiosk_exe = excluded.kiosk_exe,
+                maintenance_duration_s = excluded.maintenance_duration_s,
+                policy_snapshot_json = excluded.policy_snapshot_json,
+                keyboard_filter_snapshot_json = excluded.keyboard_filter_snapshot_json,
+                reboot_required = excluded.reboot_required,
+                maintenance_state = excluded.maintenance_state,
+                maintenance_authorization_id = excluded.maintenance_authorization_id,
+                maintenance_staff_user_id = excluded.maintenance_staff_user_id,
+                maintenance_staff_name = excluded.maintenance_staff_name,
+                maintenance_expires_at = excluded.maintenance_expires_at,
+                maintenance_started_at = excluded.maintenance_started_at,
+                maintenance_reason = excluded.maintenance_reason,
+                keyboard_filter_pending = excluded.keyboard_filter_pending,
+                last_applied_at = excluded.last_applied_at,
+                last_applied_actions_json = excluded.last_applied_actions_json,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            params![
+                record.installed as i64,
+                record.lockdown_state,
+                record.kiosk_user,
+                record.kiosk_sid,
+                record.kiosk_exe,
+                record.maintenance_duration_s.map(|v| v as i64),
+                record.policy_snapshot_json,
+                record.keyboard_filter_snapshot_json,
+                record.reboot_required as i64,
+                record.maintenance_state,
+                record.maintenance_authorization_id,
+                record.maintenance_staff_user_id,
+                record.maintenance_staff_name,
+                record.maintenance_expires_at,
+                record.maintenance_started_at,
+                record.maintenance_reason,
+                record.keyboard_filter_pending as i64,
+                record.last_applied_at,
+                record.last_applied_actions_json,
+                record.last_error,
+                record.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 fn map_open_error(err: rusqlite::Error) -> StorageError {
@@ -1034,7 +1228,7 @@ mod tests {
     fn fresh_database_migrates_and_generates_stable_installation_id() {
         let dir = tempdir().unwrap();
         let mut store = StateStore::open_in_dir(dir.path()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         assert!(store.recovered_from().is_none());
         let tables = store.table_names().unwrap();
         for expected in [
@@ -1048,6 +1242,7 @@ mod tests {
             "local_sessions",
             "offline_events",
             "journal",
+            "lockdown_state",
         ] {
             assert!(
                 tables.contains(&expected.to_string()),
@@ -1083,7 +1278,7 @@ mod tests {
                 .unwrap();
         }
         let store = StateStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         assert!(store.table_names().unwrap().contains(&"meta".to_string()));
         assert!(store
             .table_names()
@@ -1108,7 +1303,7 @@ mod tests {
             std::fs::read(broken).unwrap(),
             b"this is definitely not a sqlite database file"
         );
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         assert!(store.provisioning().unwrap().is_none());
     }
 

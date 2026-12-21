@@ -19,6 +19,9 @@ use uuid::Uuid;
 pub const DEVICE_TOKEN_HEADER: &str = "X-Device-Token";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Staff unlock and maintenance events must fail fast so the kiosk UI can
+/// surface an actionable error instead of hanging.
+pub const STAFF_UNLOCK_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeartbeatRequest {
@@ -129,6 +132,56 @@ pub struct AckRequest {
     pub result: Option<Value>,
 }
 
+/// Request body for `POST /device/staff-unlock`. `Debug` never prints the
+/// password.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StaffUnlockRequest {
+    pub email: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub duration_s: u32,
+}
+
+impl fmt::Debug for StaffUnlockRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaffUnlockRequest")
+            .field("email", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("reason", &self.reason)
+            .field("duration_s", &self.duration_s)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StaffUnlockResponse {
+    pub authorization_id: Uuid,
+    pub pc_id: Uuid,
+    pub tenant_id: Uuid,
+    pub branch_id: Uuid,
+    pub staff_user_id: Uuid,
+    pub staff_name: String,
+    pub expires_at: String,
+    pub server_time: String,
+    pub duration_s: u32,
+}
+
+/// Request body for `POST /device/maintenance-event`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaintenanceEventRequest {
+    pub event: String,
+    pub authorization_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaintenanceEventResponse {
+    pub received: bool,
+    pub server_time: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrorEnvelope {
     pub error: ErrorBody,
@@ -149,6 +202,10 @@ pub enum ApiError {
     Unauthorized { code: String, message: String },
     #[error("not found ({code}): {message}")]
     NotFound { code: String, message: String },
+    #[error("forbidden ({code}): {message}")]
+    Forbidden { code: String, message: String },
+    #[error("api unreachable: {message}")]
+    Unavailable { message: String },
     #[error("rate limited ({code}): {message}")]
     RateLimited {
         code: String,
@@ -181,10 +238,12 @@ impl ApiError {
         match self {
             ApiError::Unauthorized { code, .. }
             | ApiError::NotFound { code, .. }
+            | ApiError::Forbidden { code, .. }
             | ApiError::RateLimited { code, .. }
             | ApiError::Server { code, .. }
             | ApiError::Validation { code, .. } => code,
             ApiError::Network { .. } => "network",
+            ApiError::Unavailable { .. } => "api_unreachable",
             ApiError::InvalidResponse { .. } => "invalid_response",
             ApiError::Config { .. } => "config",
         }
@@ -209,6 +268,17 @@ impl ApiError {
 
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, ApiError::RateLimited { .. })
+    }
+
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, ApiError::Forbidden { .. })
+    }
+
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Unavailable { .. } | ApiError::Network { .. } | ApiError::Server { .. }
+        )
     }
 }
 
@@ -294,6 +364,53 @@ fn map_error_response(
     }
 }
 
+/// Maps HTTP responses for staff unlock/maintenance events to the stable
+/// contract codes: 401 `invalid_credentials`, 403 `forbidden`, 429
+/// `rate_limited`, 5xx/network `api_unreachable`.
+fn map_staff_error_response(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> ApiError {
+    let parsed = parse_error_body(body, status.canonical_reason().unwrap_or("request failed"));
+    let message = if parsed.message.is_empty() {
+        status.to_string()
+    } else {
+        parsed.message
+    };
+    let retry_after = header_retry_after(headers);
+    match status.as_u16() {
+        401 => ApiError::Unauthorized {
+            code: "invalid_credentials".to_string(),
+            message,
+        },
+        403 => ApiError::Forbidden {
+            code: "forbidden".to_string(),
+            message,
+        },
+        429 => ApiError::RateLimited {
+            code: "rate_limited".to_string(),
+            message,
+            retry_after,
+        },
+        500..=599 => ApiError::Unavailable {
+            message: format!("API returned {}: {}", status.as_u16(), message),
+        },
+        400..=499 => ApiError::Validation {
+            status: status.as_u16(),
+            code: if parsed.code.is_empty() {
+                "invalid_request".to_string()
+            } else {
+                parsed.code
+            },
+            message,
+        },
+        other => ApiError::Unavailable {
+            message: format!("API returned {other}: {message}"),
+        },
+    }
+}
+
 /// Device API surface used by the agent core and by test fakes.
 #[async_trait]
 pub trait DeviceApi: Send + Sync {
@@ -304,6 +421,26 @@ pub trait DeviceApi: Send + Sync {
         command_id: Uuid,
         request: AckRequest,
     ) -> Result<DeviceCommand, ApiError>;
+
+    /// Authorizes an audited staff maintenance window. Default rejects so
+    /// existing test fakes remain source-compatible.
+    async fn staff_unlock(
+        &self,
+        _request: StaffUnlockRequest,
+    ) -> Result<StaffUnlockResponse, ApiError> {
+        Err(ApiError::Config {
+            message: "staff_unlock is not supported by this API client".to_string(),
+        })
+    }
+
+    async fn maintenance_event(
+        &self,
+        _request: MaintenanceEventRequest,
+    ) -> Result<MaintenanceEventResponse, ApiError> {
+        Err(ApiError::Config {
+            message: "maintenance_event is not supported by this API client".to_string(),
+        })
+    }
 }
 
 /// HTTP implementation backed by `reqwest` with rustls.
@@ -409,6 +546,36 @@ impl HttpDeviceApi {
             message: e.to_string(),
         })
     }
+
+    async fn send_staff_json<B: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        url: String,
+        body: &B,
+    ) -> Result<R, ApiError> {
+        let encoded = serde_json::to_vec(body).map_err(|e| ApiError::InvalidResponse {
+            message: e.to_string(),
+        })?;
+        let req = self
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .timeout(STAFF_UNLOCK_TIMEOUT)
+            .body(encoded);
+        let resp = req.send().await.map_err(|e| ApiError::Unavailable {
+            message: strip_url(&e.to_string()),
+        })?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.bytes().await.map_err(|e| ApiError::Unavailable {
+            message: strip_url(&e.to_string()),
+        })?;
+        if !status.is_success() {
+            return Err(map_staff_error_response(status, &headers, &bytes));
+        }
+        serde_json::from_slice::<R>(&bytes).map_err(|e| ApiError::InvalidResponse {
+            message: e.to_string(),
+        })
+    }
 }
 
 fn strip_url(message: &str) -> String {
@@ -443,6 +610,22 @@ impl DeviceApi for HttpDeviceApi {
             Some(&request),
         )
         .await
+    }
+
+    async fn staff_unlock(
+        &self,
+        request: StaffUnlockRequest,
+    ) -> Result<StaffUnlockResponse, ApiError> {
+        self.send_staff_json(self.device_url("staff-unlock"), &request)
+            .await
+    }
+
+    async fn maintenance_event(
+        &self,
+        request: MaintenanceEventRequest,
+    ) -> Result<MaintenanceEventResponse, ApiError> {
+        self.send_staff_json(self.device_url("maintenance-event"), &request)
+            .await
     }
 }
 
@@ -846,5 +1029,177 @@ mod tests {
         assert!(debug.contains("redacted"));
         assert!(HttpDeviceApi::new("ftp://example.com", "x").is_err());
         assert!(HttpDeviceApi::new("http://example.com", "").is_err());
+    }
+
+    #[tokio::test]
+    async fn staff_unlock_posts_credentials_and_parses_response() {
+        let (server, api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                r#"{"authorization_id":"11111111-1111-4111-8111-111111111111","pc_id":"22222222-2222-4222-8222-222222222222","tenant_id":"33333333-3333-4333-8333-333333333333","branch_id":"44444444-4444-4444-8444-444444444444","staff_user_id":"55555555-5555-4555-8555-555555555555","staff_name":"Tech","expires_at":"2026-12-21T00:15:00Z","server_time":"2026-12-21T00:00:00Z","duration_s":900}"#.to_string(),
+            )
+        }));
+        let request = StaffUnlockRequest {
+            email: "tech@example.com".into(),
+            password: "super-secret-password".into(),
+            reason: Some("GPU swap".into()),
+            duration_s: 900,
+        };
+        assert!(!format!("{request:?}").contains("super-secret-password"));
+        let resp = api.staff_unlock(request).await.expect("staff unlock");
+        assert_eq!(resp.staff_name, "Tech");
+        assert_eq!(resp.duration_s, 900);
+        let captured = server.captured.lock().unwrap();
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].path, "/api/v1/device/staff-unlock");
+        assert_eq!(captured[0].token.as_deref(), Some("ggdev_secret_token"));
+        let body: Value = serde_json::from_str(&captured[0].body).unwrap();
+        assert_eq!(body["email"], "tech@example.com");
+        assert_eq!(body["duration_s"], 900);
+        assert_eq!(body["reason"], "GPU swap");
+    }
+
+    #[tokio::test]
+    async fn staff_unlock_maps_contract_errors() {
+        // 401 -> invalid_credentials
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                401,
+                vec![],
+                r#"{"error":{"code":"invalid_credentials","message":"Invalid email or password"}}"#
+                    .to_string(),
+            )
+        }));
+        let err = api
+            .staff_unlock(StaffUnlockRequest {
+                email: "a@b.co".into(),
+                password: "bad".into(),
+                reason: None,
+                duration_s: 900,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::Unauthorized { ref code, .. } if code == "invalid_credentials"),
+            "{err:?}"
+        );
+
+        // 403 -> forbidden
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                403,
+                vec![],
+                r#"{"error":{"code":"forbidden","message":"No"}}"#.to_string(),
+            )
+        }));
+        let err = api
+            .staff_unlock(StaffUnlockRequest {
+                email: "a@b.co".into(),
+                password: "x".into(),
+                reason: None,
+                duration_s: 300,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Forbidden { ref code, .. } if code == "forbidden"));
+        assert_eq!(err.code(), "forbidden");
+        assert!(err.is_forbidden());
+
+        // 429 -> rate_limited
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                429,
+                vec![("Retry-After".to_string(), "3".to_string())],
+                r#"{"error":{"code":"rate_limited","message":"Slow down"}}"#.to_string(),
+            )
+        }));
+        let err = api
+            .staff_unlock(StaffUnlockRequest {
+                email: "a@b.co".into(),
+                password: "x".into(),
+                reason: None,
+                duration_s: 300,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::RateLimited { ref code, .. } if code == "rate_limited"),
+            "{err:?}"
+        );
+        assert_eq!(err.code(), "rate_limited");
+
+        // 500 -> api_unreachable
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                500,
+                vec![],
+                r#"{"error":{"code":"internal_error","message":"Oops"}}"#.to_string(),
+            )
+        }));
+        let err = api
+            .staff_unlock(StaffUnlockRequest {
+                email: "a@b.co".into(),
+                password: "x".into(),
+                reason: None,
+                duration_s: 300,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Unavailable { .. }), "{err:?}");
+        assert_eq!(err.code(), "api_unreachable");
+
+        // Network failure -> api_unreachable
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let api = HttpDeviceApi::new(&format!("http://{addr}"), "ggdev_secret_token").unwrap();
+        let err = api
+            .maintenance_event(MaintenanceEventRequest {
+                event: "failed".into(),
+                authorization_id: Uuid::new_v4(),
+                detail: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Unavailable { .. }), "{err:?}");
+        assert_eq!(err.code(), "api_unreachable");
+    }
+
+    #[tokio::test]
+    async fn maintenance_event_posts_and_never_leaks_password_debug() {
+        let (server, api) = api_with(Box::new(|_| {
+            (
+                200,
+                vec![],
+                r#"{"received":true,"server_time":"2026-12-21T00:00:00Z"}"#.to_string(),
+            )
+        }));
+        let authorization_id = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let resp = api
+            .maintenance_event(MaintenanceEventRequest {
+                event: "started".into(),
+                authorization_id,
+                detail: Some("auto logon disabled".into()),
+            })
+            .await
+            .expect("maintenance event");
+        assert!(resp.received);
+        let captured = server.captured.lock().unwrap();
+        assert_eq!(captured[0].path, "/api/v1/device/maintenance-event");
+        let body: Value = serde_json::from_str(&captured[0].body).unwrap();
+        assert_eq!(body["event"], "started");
+        assert_eq!(body["authorization_id"], authorization_id.to_string());
+
+        let debug = format!(
+            "{:?}",
+            StaffUnlockRequest {
+                email: "a@b.co".into(),
+                password: "leaky-password".into(),
+                reason: None,
+                duration_s: 900,
+            }
+        );
+        assert!(!debug.contains("leaky-password"));
     }
 }

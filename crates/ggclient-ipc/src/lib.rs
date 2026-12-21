@@ -18,6 +18,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_ADMIN_PIPE_NAME: &str = r"\\.\pipe\ggclient-agent-admin";
+pub const CLIENT_KIND_KIOSK: &str = "kiosk";
+pub const CLIENT_KIND_ADMIN: &str = "admin";
 
 pub mod dispatch;
 pub mod framing;
@@ -27,8 +30,8 @@ pub mod unix;
 pub mod windows_pipe;
 
 pub use dispatch::{
-    dispatch_request, handle_request_value, IpcHandler, JournalSink, MemoryJournal, MethodKind,
-    NoopJournal,
+    dispatch_request, dispatch_request_async, handle_request_value, IpcHandler, JournalSink,
+    MemoryJournal, MethodKind, NoopJournal,
 };
 pub use framing::{decode_frame, encode_frame, read_frame, write_frame, FrameError};
 
@@ -265,6 +268,189 @@ pub struct LaunchGameResult {
     pub game_id: String,
 }
 
+// ---- Kiosk lockdown / maintenance DTOs ----
+
+/// Staff credentials submitted from the kiosk over local IPC. `Debug` never
+/// prints the password.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StaffUnlockParams {
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl std::fmt::Debug for StaffUnlockParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffUnlockParams")
+            .field("email", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+impl StaffUnlockParams {
+    pub fn validate(&self) -> Result<(), IpcError> {
+        let email = self.email.trim();
+        if email.is_empty() || email.chars().count() > 255 {
+            return Err(IpcError::invalid_request(
+                "invalid email: must be 1..=255 characters",
+            ));
+        }
+        if email.chars().any(|c| c.is_control()) {
+            return Err(IpcError::invalid_request(
+                "invalid email: must not contain control characters",
+            ));
+        }
+        if self.password.is_empty() || self.password.chars().count() > 256 {
+            return Err(IpcError::invalid_request(
+                "invalid password: must be 1..=256 characters",
+            ));
+        }
+        if let Some(reason) = &self.reason {
+            if reason.chars().count() > 200 {
+                return Err(IpcError::invalid_request(
+                    "invalid reason: must be at most 200 characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StaffUnlockResult {
+    pub authorization_id: String,
+    pub staff_name: String,
+    pub expires_at: String,
+    pub duration_s: u32,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StaffLockResult {
+    pub state: String,
+}
+
+/// Kiosk-visible lockdown/maintenance summary. Never includes paths, SIDs or
+/// policy details.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GetLockdownStatusResult {
+    pub lockdown_state: String,
+    pub maintenance_state: String,
+    pub maintenance_expires_at: Option<String>,
+    pub kiosk_user: Option<String>,
+}
+
+// ---- Admin lockdown DTOs ----
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LockdownApplyParams {
+    pub kiosk_exe: String,
+    #[serde(default = "default_maintenance_duration_s")]
+    pub maintenance_duration_s: u32,
+}
+
+pub fn default_maintenance_duration_s() -> u32 {
+    900
+}
+
+pub const MIN_MAINTENANCE_DURATION_S: u32 = 300;
+pub const MAX_MAINTENANCE_DURATION_S: u32 = 3600;
+pub const MAX_KIOSK_EXE_LEN: usize = 512;
+
+/// Portable validation for the kiosk executable path. Kept in the IPC crate so
+/// admin requests are rejected before any handler or OS call runs.
+pub fn validate_kiosk_exe_path(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > MAX_KIOSK_EXE_LEN {
+        return Err("kiosk_exe must be 1..=512 characters".into());
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\0')
+    {
+        return Err("kiosk_exe must not contain control characters or quotes".into());
+    }
+    let bytes = value.as_bytes();
+    let drive_absolute = bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !drive_absolute {
+        return Err("kiosk_exe must be an absolute Windows path".into());
+    }
+    let file = value.rsplit(['\\', '/']).next().unwrap_or("");
+    if file.is_empty() || file == "." || file == ".." {
+        return Err("kiosk_exe must name a file".into());
+    }
+    if !file.to_ascii_lowercase().ends_with(".exe") {
+        return Err("kiosk_exe must point to a .exe file".into());
+    }
+    if value.contains("..") {
+        return Err("kiosk_exe must not contain '..'".into());
+    }
+    Ok(())
+}
+
+impl LockdownApplyParams {
+    pub fn validate(&self) -> Result<(), IpcError> {
+        validate_kiosk_exe_path(&self.kiosk_exe).map_err(IpcError::invalid_request)?;
+        if !(MIN_MAINTENANCE_DURATION_S..=MAX_MAINTENANCE_DURATION_S)
+            .contains(&self.maintenance_duration_s)
+        {
+            return Err(IpcError::invalid_request(
+                "maintenance_duration_s must be between 300 and 3600 seconds",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockdownApplyResult {
+    pub state: String,
+    pub reboot_required: bool,
+    pub kiosk_user: String,
+    pub kiosk_sid: String,
+    pub kiosk_exe: String,
+    pub maintenance_duration_s: u32,
+    pub actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockdownRemoveResult {
+    pub state: String,
+    pub reboot_required: bool,
+    pub actions: Vec<String>,
+}
+
+/// Full admin-facing lockdown status.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockdownStatusResult {
+    pub lockdown_state: String,
+    pub reboot_required: bool,
+    pub kiosk_user: Option<String>,
+    pub kiosk_sid: Option<String>,
+    pub kiosk_exe: Option<String>,
+    pub maintenance_state: String,
+    pub maintenance_expires_at: Option<String>,
+    pub maintenance_duration_s: Option<u32>,
+    pub policy_snapshot_present: bool,
+    pub keyboard_filter_snapshot_present: bool,
+    pub keyboard_filter_pending: bool,
+    pub last_applied_at: Option<String>,
+    pub last_error: Option<String>,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EndMaintenanceResult {
+    pub state: String,
+}
+
 #[derive(Debug, Error)]
 pub enum IpcTransportError {
     #[error("io error: {0}")]
@@ -289,11 +475,27 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    server_handshake_for_kind(reader, writer, agent_version, CLIENT_KIND_KIOSK).await
+}
+
+/// Performs the server-side handshake, requiring the expected `client_kind`
+/// (`kiosk` or `admin`). A kiosk client cannot connect to the admin pipe and
+/// vice versa.
+pub async fn server_handshake_for_kind<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    agent_version: &str,
+    expected_client_kind: &str,
+) -> Result<String, IpcTransportError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let hello: Hello = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, read_frame(reader))
         .await
         .map_err(|_| IpcTransportError::Timeout)?
         .map_err(IpcTransportError::from)?;
-    if hello.protocol != PROTOCOL_VERSION || hello.client_kind != "kiosk" {
+    if hello.protocol != PROTOCOL_VERSION || hello.client_kind != expected_client_kind {
         let err = IpcError::unauthorized_client("Unsupported protocol or client kind");
         let _ = write_frame(writer, &Response::error("hello", err)).await;
         return Err(IpcTransportError::Protocol {
@@ -320,9 +522,28 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    client_handshake_as(reader, writer, CLIENT_KIND_KIOSK).await
+}
+
+/// Client-side handshake that identifies itself as `client_kind` (`kiosk` by
+/// default for existing callers, `admin` for the admin pipe/CLI).
+pub async fn client_handshake_as<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    client_kind: &str,
+) -> Result<Welcome, IpcTransportError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if client_kind != CLIENT_KIND_KIOSK && client_kind != CLIENT_KIND_ADMIN {
+        return Err(IpcTransportError::Config(
+            "unsupported client kind".to_string(),
+        ));
+    }
     let hello = Hello {
         protocol: PROTOCOL_VERSION,
-        client_kind: "kiosk".to_string(),
+        client_kind: client_kind.to_string(),
     };
     write_frame(writer, &hello).await?;
     let welcome: Welcome = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, read_frame(reader))
@@ -381,7 +602,15 @@ where
     W: AsyncWrite + Unpin,
 {
     let agent_version = handler.agent_version();
-    let session_id = match server_handshake(&mut reader, &mut writer, &agent_version).await {
+    let client_kind = handler.client_kind();
+    let session_id = match server_handshake_for_kind(
+        &mut reader,
+        &mut writer,
+        &agent_version,
+        client_kind,
+    )
+    .await
+    {
         Ok(id) => id,
         Err(err) => {
             journal.record(
@@ -395,7 +624,7 @@ where
     journal.record(
         "ipc.session_opened",
         Some(&session_id),
-        &serde_json::json!({"protocol": PROTOCOL_VERSION}),
+        &serde_json::json!({"protocol": PROTOCOL_VERSION, "client_kind": client_kind}),
     );
     let outcome = session_request_loop(&mut reader, &mut writer, &handler, &journal).await;
     journal.record(
@@ -435,10 +664,7 @@ where
             }
             Ok(Ok(value)) => value,
         };
-        let resp = match handle_request_value(handler.as_ref(), value) {
-            Ok(resp) => resp,
-            Err(resp) => resp,
-        };
+        let resp = dispatch::handle_request_value_async(handler.as_ref(), value).await;
         let ok = resp.ok;
         let code = resp.error.as_ref().map(|e| e.code.clone());
         let id = resp.id.clone();

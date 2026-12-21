@@ -1,4 +1,13 @@
-import type { Customer, Game, PcStatus } from "./types";
+import type {
+  Customer,
+  Game,
+  LockdownStatus,
+  MaintenanceState,
+  PcStatus,
+  StaffLockResult,
+  StaffUnlockArgs,
+  StaffUnlockResult,
+} from "./types";
 
 /**
  * Preview-only in-memory transport. It mirrors the Tauri command contract so
@@ -95,10 +104,15 @@ export interface MockBackendOptions {
   autoSession?: boolean;
 }
 
+const PREVIEW_MAINTENANCE_DURATION_S = 900;
+const PREVIEW_MAINTENANCE_AUTH_ID = "00000000-0000-4000-8000-000000000001";
+
 export class MockBackend {
   readonly mode = "preview" as const;
   private signedIn: boolean;
   private customer: Customer;
+  private maintenanceState: MaintenanceState = "idle";
+  private maintenanceExpiresAt: string | null = null;
 
   constructor(options: MockBackendOptions = {}) {
     this.signedIn = options.autoSession === true;
@@ -149,6 +163,49 @@ export class MockBackend {
     throw {
       code: "preview_mode",
       message: "Preview: launch is handled by the Agent on Windows.",
+    };
+  }
+
+  async staffUnlock(args: StaffUnlockArgs): Promise<StaffUnlockResult> {
+    await wait(350);
+    const email = args.email.trim();
+    // Easy to demo: any email containing "@" with a password of 4+ characters
+    // unlocks; anything else exercises the inline invalid-credentials state.
+    if (!email || !email.includes("@") || args.password.length < 4) {
+      throw { code: "invalid_credentials", message: "Email or password is incorrect." };
+    }
+    if (this.maintenanceState !== "idle") {
+      throw { code: "maintenance_active", message: "Maintenance access is already active." };
+    }
+    const expiresAt = new Date(Date.now() + PREVIEW_MAINTENANCE_DURATION_S * 1000).toISOString();
+    this.maintenanceState = "authorized";
+    this.maintenanceExpiresAt = expiresAt;
+    return {
+      authorization_id: PREVIEW_MAINTENANCE_AUTH_ID,
+      staff_name: "Alex Morgan",
+      expires_at: expiresAt,
+      duration_s: PREVIEW_MAINTENANCE_DURATION_S,
+      state: "maintenance_pending",
+    };
+  }
+
+  async staffLock(): Promise<StaffLockResult> {
+    await wait(420);
+    if (this.maintenanceState === "idle") {
+      throw { code: "no_active_maintenance", message: "No maintenance session is active." };
+    }
+    this.maintenanceState = "idle";
+    this.maintenanceExpiresAt = null;
+    return { state: "relocking" };
+  }
+
+  async getLockdownStatus(): Promise<LockdownStatus> {
+    await wait(140);
+    return {
+      lockdown_state: "installed",
+      maintenance_state: this.maintenanceState,
+      maintenance_expires_at: this.maintenanceExpiresAt,
+      kiosk_user: "GGKiosk",
     };
   }
 }

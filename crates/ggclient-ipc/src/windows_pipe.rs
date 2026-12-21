@@ -26,8 +26,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::{
-    client_handshake, client_roundtrip, serve_session, IpcError, IpcHandler, IpcTransportError,
-    JournalSink, Response, ShutdownSignal, DEFAULT_REQUEST_TIMEOUT,
+    client_handshake_as, client_roundtrip, serve_session, IpcError, IpcHandler, IpcTransportError,
+    JournalSink, Response, ShutdownSignal, CLIENT_KIND_ADMIN, CLIENT_KIND_KIOSK,
+    DEFAULT_REQUEST_TIMEOUT,
 };
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\ggclient-agent";
@@ -52,22 +53,8 @@ impl Drop for PipeSecurity {
 
 /// Builds a `SECURITY_ATTRIBUTES` block whose DACL grants full access to
 /// SYSTEM, Builtin Administrators and (optionally) the configured kiosk user.
-fn build_security_attributes(kiosk_sid: Option<&str>) -> Result<PipeSecurity, IpcError> {
-    let mut sddl = String::from("D:(A;;GA;;;SY)(A;;GA;;;BA)");
-    if let Some(sid) = kiosk_sid.filter(|s| !s.trim().is_empty()) {
-        // Reject SDDL injection characters in the configured SID string.
-        if !sid
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(IpcError::new(
-                "invalid_request",
-                "invalid kiosk SID configuration",
-            ));
-        }
-        sddl.push_str(&format!("(A;;GA;;;{sid})"));
-    }
-    let wide = to_wide(&sddl);
+fn build_security_attributes_from_sddl(sddl: &str) -> Result<PipeSecurity, IpcError> {
+    let wide = to_wide(sddl);
     let mut sd: *mut c_void = std::ptr::null_mut();
     // SAFETY: pointers are valid for the duration of the call; SDDL is NUL-terminated.
     let ok = unsafe {
@@ -96,6 +83,36 @@ fn build_security_attributes(kiosk_sid: Option<&str>) -> Result<PipeSecurity, Ip
         bInheritHandle: 0,
     });
     Ok(PipeSecurity { sd, attrs })
+}
+
+/// Kiosk pipe DACL: SYSTEM, Builtin Administrators and the configured kiosk
+/// user SID (if provided).
+fn build_security_attributes(kiosk_sid: Option<&str>) -> Result<PipeSecurity, IpcError> {
+    build_sddl_for_sids(kiosk_sid.and_then(|s| (!s.trim().is_empty()).then_some(s)))
+}
+
+/// Admin pipe DACL: SYSTEM and Builtin Administrators only. Never grants the
+/// kiosk user access.
+fn build_admin_security_attributes() -> Result<PipeSecurity, IpcError> {
+    build_sddl_for_sids(None)
+}
+
+fn build_sddl_for_sids(extra_sid: Option<&str>) -> Result<PipeSecurity, IpcError> {
+    let mut sddl = String::from("D:(A;;GA;;;SY)(A;;GA;;;BA)");
+    if let Some(sid) = extra_sid {
+        // Reject SDDL injection characters in the configured SID string.
+        if !sid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(IpcError::new(
+                "invalid_request",
+                "invalid kiosk SID configuration",
+            ));
+        }
+        sddl.push_str(&format!("(A;;GA;;;{sid})"));
+    }
+    build_security_attributes_from_sddl(&sddl)
 }
 
 impl PipeSecurity {
@@ -173,6 +190,7 @@ pub struct WindowsPipeServer {
     pipe_name: String,
     allowed_client_exe: Option<PathBuf>,
     kiosk_sid: Option<String>,
+    admin_only: bool,
 }
 
 impl WindowsPipeServer {
@@ -185,6 +203,18 @@ impl WindowsPipeServer {
             pipe_name: pipe_name.into(),
             allowed_client_exe,
             kiosk_sid,
+            admin_only: false,
+        }
+    }
+
+    /// Admin pipe: DACL includes only SYSTEM and BUILTIN\Administrators and
+    /// the client executable is verified against the agent executable.
+    pub fn new_admin(pipe_name: impl Into<String>, allowed_client_exe: Option<PathBuf>) -> Self {
+        Self {
+            pipe_name: pipe_name.into(),
+            allowed_client_exe,
+            kiosk_sid: None,
+            admin_only: true,
         }
     }
 
@@ -199,8 +229,12 @@ impl WindowsPipeServer {
             let server = {
                 let mut opts = ServerOptions::new();
                 opts.first_pipe_instance(first_instance);
-                let mut security = build_security_attributes(self.kiosk_sid.as_deref())
-                    .map_err(|e| IpcTransportError::Config(format!("{}: {}", e.code, e.message)))?;
+                let mut security = if self.admin_only {
+                    build_admin_security_attributes()
+                } else {
+                    build_security_attributes(self.kiosk_sid.as_deref())
+                }
+                .map_err(|e| IpcTransportError::Config(format!("{}: {}", e.code, e.message)))?;
                 // SAFETY: `security` owns a valid SECURITY_ATTRIBUTES + SD for the
                 // duration of this CreateNamedPipe call; the OS copies the descriptor.
                 unsafe {
@@ -258,17 +292,38 @@ impl WindowsPipeClient {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<Response, IpcTransportError> {
+        self.request_as(method, params, timeout, CLIENT_KIND_KIOSK)
+            .await
+    }
+
+    pub async fn request_as(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        client_kind: &str,
+    ) -> Result<Response, IpcTransportError> {
         let opts = tokio::net::windows::named_pipe::ClientOptions::new();
         let client = opts
             .open(&self.pipe_name)
             .map_err(|e| IpcTransportError::Config(format!("failed to open named pipe: {e}")))?;
         let (mut reader, mut writer) = tokio::io::split(client);
         tokio::time::timeout(timeout, async {
-            let _welcome = client_handshake(&mut reader, &mut writer).await?;
+            let _welcome = client_handshake_as(&mut reader, &mut writer, client_kind).await?;
             client_roundtrip(&mut reader, &mut writer, method, params, timeout).await
         })
         .await
         .map_err(|_| IpcTransportError::Timeout)?
+    }
+
+    pub async fn admin_request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<Response, IpcTransportError> {
+        self.request_as(method, params, timeout, CLIENT_KIND_ADMIN)
+            .await
     }
 
     pub async fn ping(&self) -> Result<Response, IpcTransportError> {

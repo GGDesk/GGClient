@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use ggclient_agent_storage::SecretProtector;
 use ggclient_ipc::{
-    GameHealth, GameSummary, GetStatusResult, IpcError, IpcHandler, JournalSink, LaunchGameParams,
-    LaunchGameResult, ListGamesResult, PingResult,
+    EndMaintenanceResult, GameHealth, GameSummary, GetLockdownStatusResult, GetStatusResult,
+    IpcError, IpcHandler, JournalSink, LaunchGameParams, LaunchGameResult, ListGamesResult,
+    LockdownApplyParams, LockdownApplyResult, LockdownRemoveResult, LockdownStatusResult,
+    PingResult, StaffLockResult, StaffUnlockParams, StaffUnlockResult, CLIENT_KIND_ADMIN,
 };
 use serde_json::Value;
 
@@ -11,6 +14,11 @@ use crate::config::Config;
 use crate::launch::{
     check_install, parse_launch_args, GameLauncher, InstallCheck, LaunchError, LaunchSpec,
     SystemLauncher,
+};
+use crate::lockdown::{
+    admin_lockdown_status, apply_lockdown, begin_end_maintenance, begin_staff_lock,
+    begin_staff_unlock, lockdown_status_for_kiosk, remove_lockdown, LockdownController,
+    MaintenanceRuntime,
 };
 use crate::time::{iso, parse_iso, Clock, RuntimeStatus};
 use crate::{lock_store, SharedStore};
@@ -46,6 +54,7 @@ pub struct AgentIpcHandler {
     config: Arc<Config>,
     clock: Arc<dyn Clock>,
     launcher: Arc<dyn GameLauncher>,
+    maintenance: Option<MaintenanceRuntime>,
 }
 
 impl AgentIpcHandler {
@@ -63,11 +72,17 @@ impl AgentIpcHandler {
             config,
             clock,
             launcher: Arc::new(SystemLauncher),
+            maintenance: None,
         }
     }
 
     pub fn with_launcher(mut self, launcher: Arc<dyn GameLauncher>) -> Self {
         self.launcher = launcher;
+        self
+    }
+
+    pub fn with_maintenance(mut self, runtime: MaintenanceRuntime) -> Self {
+        self.maintenance = Some(runtime);
         self
     }
 }
@@ -79,6 +94,20 @@ fn ipc_storage_error(err: impl std::fmt::Display) -> IpcError {
 }
 
 impl AgentIpcHandler {
+    fn require_provisioned(&self) -> Result<(), IpcError> {
+        let guard = lock_store(&self.store);
+        guard
+            .provisioning()
+            .map_err(ipc_storage_error)?
+            .ok_or_else(|| IpcError::agent_not_ready("PC is not provisioned"))?;
+        guard.load_token(self.protector.as_ref()).map_err(|_| {
+            IpcError::agent_not_ready(
+                "device token is missing or unreadable; re-provisioning is required",
+            )
+        })?;
+        Ok(())
+    }
+
     fn persist_game_health(
         &self,
         pc_id: &str,
@@ -116,6 +145,7 @@ pub fn map_game_health(status: &str) -> GameHealth {
     }
 }
 
+#[async_trait]
 impl IpcHandler for AgentIpcHandler {
     fn ping(&self) -> PingResult {
         let guard = lock_store(&self.store);
@@ -375,6 +405,105 @@ impl IpcHandler for AgentIpcHandler {
                 }
             }
         }
+    }
+
+    async fn staff_unlock(
+        &self,
+        params: &StaffUnlockParams,
+    ) -> Result<StaffUnlockResult, IpcError> {
+        params.validate()?;
+        self.require_provisioned()?;
+        let Some(runtime) = self.maintenance.as_ref() else {
+            return Err(IpcError::new(
+                "lockdown_not_installed",
+                "Kiosk lockdown is not installed on this PC",
+            ));
+        };
+        begin_staff_unlock(runtime, params).await
+    }
+
+    async fn staff_lock(&self) -> Result<StaffLockResult, IpcError> {
+        self.require_provisioned()?;
+        let Some(runtime) = self.maintenance.as_ref() else {
+            return Err(IpcError::new(
+                "lockdown_not_installed",
+                "Kiosk lockdown is not installed on this PC",
+            ));
+        };
+        begin_staff_lock(runtime)
+    }
+
+    async fn get_lockdown_status(&self) -> Result<GetLockdownStatusResult, IpcError> {
+        self.require_provisioned()?;
+        lockdown_status_for_kiosk(&self.store)
+    }
+}
+
+/// Admin-pipe handler. Implements only admin lockdown methods; kiosk methods
+/// are rejected by dispatch because `client_kind()` is `admin`.
+pub struct AdminIpcHandler {
+    store: SharedStore,
+    clock: Arc<dyn Clock>,
+    controller: Arc<dyn LockdownController>,
+    maintenance: MaintenanceRuntime,
+}
+
+impl AdminIpcHandler {
+    pub fn new(
+        store: SharedStore,
+        clock: Arc<dyn Clock>,
+        controller: Arc<dyn LockdownController>,
+        maintenance: MaintenanceRuntime,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            controller,
+            maintenance,
+        }
+    }
+}
+
+#[async_trait]
+impl IpcHandler for AdminIpcHandler {
+    fn client_kind(&self) -> &'static str {
+        CLIENT_KIND_ADMIN
+    }
+
+    fn ping(&self) -> PingResult {
+        let guard = lock_store(&self.store);
+        let pc_id = guard.provisioning().ok().flatten().map(|p| p.pc_id);
+        PingResult {
+            agent_version: self.agent_version(),
+            pc_id,
+            enrolment: "admin".to_string(),
+            api_reachable: false,
+        }
+    }
+
+    async fn lockdown_status(&self) -> Result<LockdownStatusResult, IpcError> {
+        admin_lockdown_status(&self.store, self.controller.as_ref()).await
+    }
+
+    async fn lockdown_apply(
+        &self,
+        params: &LockdownApplyParams,
+    ) -> Result<LockdownApplyResult, IpcError> {
+        apply_lockdown(
+            &self.store,
+            self.clock.as_ref(),
+            self.controller.as_ref(),
+            params,
+        )
+        .await
+    }
+
+    async fn lockdown_remove(&self) -> Result<LockdownRemoveResult, IpcError> {
+        remove_lockdown(&self.store, self.clock.as_ref(), self.controller.as_ref()).await
+    }
+
+    async fn end_maintenance(&self) -> Result<EndMaintenanceResult, IpcError> {
+        begin_end_maintenance(&self.maintenance)
     }
 }
 

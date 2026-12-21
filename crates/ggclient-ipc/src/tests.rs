@@ -1,4 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
 #[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
@@ -18,9 +20,11 @@ use crate::framing::{decode_frame, encode_frame, FrameError};
 #[cfg(unix)]
 use crate::unix::{verify_peer_uid, UnixIpcClient, UnixSocketServer};
 use crate::{
-    dispatch_request, GameHealth, GameSummary, GetStatusResult, IpcError, IpcHandler,
-    LaunchGameParams, LaunchGameResult, ListGamesResult, MethodKind, PingResult, Request,
-    MAX_FRAME_BYTES,
+    dispatch_request, dispatch_request_async, EndMaintenanceResult, GameHealth, GameSummary,
+    GetLockdownStatusResult, GetStatusResult, IpcError, IpcHandler, LaunchGameParams,
+    LaunchGameResult, ListGamesResult, LockdownApplyParams, LockdownApplyResult,
+    LockdownRemoveResult, LockdownStatusResult, MethodKind, PingResult, Request, StaffLockResult,
+    StaffUnlockParams, StaffUnlockResult, MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
 use crate::{IpcTransportError, Response, ShutdownController};
@@ -186,7 +190,7 @@ fn dispatch_only_allows_ping_and_get_status_and_validates_params() {
     assert!(resp.ok);
     assert_eq!(resp.result.unwrap()["games_cached"], 2);
 
-    for method in ["stop_game", "exec", "staff_unlock", ""] {
+    for method in ["stop_game", "exec", "bogus_method", ""] {
         let resp = dispatch_request(
             &handler,
             Request {
@@ -546,4 +550,371 @@ async fn malformed_request_frame_gets_invalid_request_error() {
 
     controller.shutdown();
     let _ = server_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// Lockdown / maintenance DTO validation and client-kind isolation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lockdown_dtos_are_strict_allowlisted_and_redact_credentials() {
+    // Unknown fields are rejected on staff unlock and admin apply params.
+    let err = serde_json::from_value::<StaffUnlockParams>(json!({
+        "email": "a@example.com",
+        "password": "pw",
+        "unexpected": true
+    }))
+    .unwrap_err();
+    assert!(err.to_string().contains("unexpected"));
+
+    let params: StaffUnlockParams = serde_json::from_value(json!({
+        "email": "a@example.com",
+        "password": "secret-password"
+    }))
+    .unwrap();
+    assert!(params.reason.is_none());
+    params.validate().unwrap();
+    let debug = format!("{params:?}");
+    assert!(!debug.contains("secret-password"));
+    assert!(!debug.contains("a@example.com"));
+
+    // Length validation boundaries.
+    let reason_ok = StaffUnlockParams {
+        email: "a@example.com".into(),
+        password: "pw".into(),
+        reason: Some("r".repeat(200)),
+    };
+    reason_ok.validate().unwrap();
+    let reason_long = StaffUnlockParams {
+        email: "a@example.com".into(),
+        password: "pw".into(),
+        reason: Some("r".repeat(201)),
+    };
+    assert_eq!(reason_long.validate().unwrap_err().code, "invalid_request");
+    let long_password = StaffUnlockParams {
+        email: "a@example.com".into(),
+        password: "p".repeat(257),
+        reason: None,
+    };
+    assert_eq!(
+        long_password.validate().unwrap_err().code,
+        "invalid_request"
+    );
+    let long_email = StaffUnlockParams {
+        email: format!("{}@x", "e".repeat(254)),
+        password: "pw".into(),
+        reason: None,
+    };
+    assert_eq!(long_email.validate().unwrap_err().code, "invalid_request");
+
+    // Admin apply params reject unknown keys and default duration to 900.
+    let err = serde_json::from_value::<LockdownApplyParams>(json!({
+        "kiosk_exe": "C:\\GGKiosk\\kiosk.exe",
+        "extra": 1
+    }))
+    .unwrap_err();
+    assert!(err.to_string().contains("extra"));
+    let applied: LockdownApplyParams = serde_json::from_value(json!({
+        "kiosk_exe": "C:\\GGKiosk\\kiosk.exe"
+    }))
+    .unwrap();
+    assert_eq!(applied.maintenance_duration_s, 900);
+    applied.validate().unwrap();
+
+    for (path, expected_ok) in [
+        ("C:\\GGKiosk\\kiosk.exe", true),
+        ("c:/GGKiosk/Kiosk.EXE", true),
+        ("C:\\GGKiosk\\kiosk.exe ", false),
+        ("C:\\GGKiosk\\kiosk.bat", false),
+        ("C:\\GGKiosk\\..\\kiosk.exe", false),
+        ("\\\\server\\share\\kiosk.exe", false),
+        ("/usr/bin/kiosk.exe", false),
+        ("C:\\GGKiosk\\k\"iosk.exe", false),
+        ("", false),
+    ] {
+        let params = LockdownApplyParams {
+            kiosk_exe: path.into(),
+            maintenance_duration_s: 900,
+        };
+        assert_eq!(params.validate().is_ok(), expected_ok, "path {path:?}");
+    }
+    for (duration, expected_ok) in [(299, false), (300, true), (3600, true), (3601, false)] {
+        let params = LockdownApplyParams {
+            kiosk_exe: "C:\\GGKiosk\\kiosk.exe".into(),
+            maintenance_duration_s: duration,
+        };
+        assert_eq!(
+            params.validate().is_ok(),
+            expected_ok,
+            "duration {duration}"
+        );
+    }
+
+    // Result DTO shapes serialize with the documented field names.
+    let result = StaffUnlockResult {
+        authorization_id: "77777777-7777-4777-8777-777777777777".into(),
+        staff_name: "Jane".into(),
+        expires_at: "2026-12-20T10:15:00Z".into(),
+        duration_s: 900,
+        state: "maintenance_pending".into(),
+    };
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["state"], "maintenance_pending");
+    assert_eq!(value["duration_s"], 900);
+    assert_eq!(
+        serde_json::to_value(StaffLockResult {
+            state: "relocking".into()
+        })
+        .unwrap()["state"],
+        "relocking"
+    );
+    assert_eq!(
+        serde_json::to_value(EndMaintenanceResult {
+            state: "relocking".into()
+        })
+        .unwrap()["state"],
+        "relocking"
+    );
+    let kiosk_status = serde_json::to_value(GetLockdownStatusResult {
+        lockdown_state: "installed".into(),
+        maintenance_state: "idle".into(),
+        maintenance_expires_at: None,
+        kiosk_user: Some("GGKiosk".into()),
+    })
+    .unwrap();
+    assert_eq!(
+        kiosk_status.as_object().unwrap().keys().count(),
+        4,
+        "kiosk status must not expose admin fields"
+    );
+}
+
+struct AdminFakeHandler {
+    apply_calls: AtomicUsize,
+}
+
+impl AdminFakeHandler {
+    fn new() -> Self {
+        Self {
+            apply_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl IpcHandler for AdminFakeHandler {
+    fn client_kind(&self) -> &'static str {
+        "admin"
+    }
+
+    fn ping(&self) -> PingResult {
+        PingResult {
+            agent_version: "0.1.0-test".into(),
+            pc_id: None,
+            enrolment: "admin".into(),
+            api_reachable: false,
+        }
+    }
+
+    async fn lockdown_status(&self) -> Result<LockdownStatusResult, IpcError> {
+        Ok(LockdownStatusResult {
+            lockdown_state: "inactive".into(),
+            reboot_required: false,
+            kiosk_user: None,
+            kiosk_sid: None,
+            kiosk_exe: None,
+            maintenance_state: "idle".into(),
+            maintenance_expires_at: None,
+            maintenance_duration_s: None,
+            policy_snapshot_present: false,
+            keyboard_filter_snapshot_present: false,
+            keyboard_filter_pending: false,
+            last_applied_at: None,
+            last_error: None,
+            platform: "non_windows".into(),
+        })
+    }
+
+    async fn lockdown_apply(
+        &self,
+        params: &LockdownApplyParams,
+    ) -> Result<LockdownApplyResult, IpcError> {
+        self.apply_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(LockdownApplyResult {
+            state: "installed".into(),
+            reboot_required: false,
+            kiosk_user: "GGKiosk".into(),
+            kiosk_sid: "S-1-5-21-1000".into(),
+            kiosk_exe: params.kiosk_exe.clone(),
+            maintenance_duration_s: params.maintenance_duration_s,
+            actions: vec!["stub".into()],
+        })
+    }
+
+    async fn lockdown_remove(&self) -> Result<LockdownRemoveResult, IpcError> {
+        Ok(LockdownRemoveResult {
+            state: "inactive".into(),
+            reboot_required: true,
+            actions: vec!["stub".into()],
+        })
+    }
+
+    async fn end_maintenance(&self) -> Result<EndMaintenanceResult, IpcError> {
+        Ok(EndMaintenanceResult {
+            state: "relocking".into(),
+        })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn admin_socket_requires_admin_client_kind_and_enforces_method_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("admin.sock");
+    let handler = Arc::new(AdminFakeHandler::new());
+    let journal = Arc::new(MemoryJournal::default());
+    let (controller, signal) = ShutdownController::new();
+    let server = UnixSocketServer::new(&socket_path);
+    let server_task = tokio::spawn(server.run(
+        Arc::clone(&handler) as Arc<dyn IpcHandler>,
+        Arc::clone(&journal) as Arc<dyn crate::JournalSink>,
+        signal,
+    ));
+    for _ in 0..200 {
+        if socket_path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(socket_path.exists(), "admin unix socket was not created");
+
+    let client = UnixIpcClient::new(&socket_path);
+    // Admin client kind is required by the handshake: a default kiosk client
+    // is rejected before it can send any request.
+    let rejected = client.ping().await;
+    assert!(rejected.is_err(), "kiosk client must not open admin socket");
+    assert!(journal
+        .entries()
+        .iter()
+        .any(|(t, _, _)| t == "ipc.session_rejected"));
+    assert_eq!(handler.apply_calls.load(Ordering::SeqCst), 0);
+
+    // Admin requests dispatch correctly.
+    let status = client
+        .admin_request("lockdown_status", json!({}), Duration::from_secs(3))
+        .await
+        .expect("admin status");
+    assert!(status.ok);
+    assert_eq!(status.result.unwrap()["platform"], "non_windows");
+
+    let applied = client
+        .admin_request(
+            "lockdown_apply",
+            json!({"kiosk_exe": "C:\\GGKiosk\\kiosk.exe", "maintenance_duration_s": 600}),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("admin apply");
+    assert!(applied.ok);
+    assert_eq!(applied.result.unwrap()["maintenance_duration_s"], 600);
+    assert_eq!(handler.apply_calls.load(Ordering::SeqCst), 1);
+
+    let removed = client
+        .admin_request("lockdown_remove", json!({}), Duration::from_secs(3))
+        .await
+        .expect("admin remove");
+    assert!(removed.ok);
+    let ended = client
+        .admin_request("end_maintenance", json!({}), Duration::from_secs(3))
+        .await
+        .expect("admin end maintenance");
+    assert!(ended.ok);
+    assert_eq!(ended.result.unwrap()["state"], "relocking");
+
+    // Kiosk methods are rejected on the admin channel.
+    for method in [
+        "staff_unlock",
+        "staff_lock",
+        "get_lockdown_status",
+        "get_status",
+        "list_games",
+    ] {
+        let response = client
+            .admin_request(method, json!({}), Duration::from_secs(3))
+            .await
+            .expect("method isolation response");
+        assert!(!response.ok, "{method} must be rejected on admin channel");
+        assert_eq!(response.error.unwrap().code, "unsupported_method");
+    }
+    // Shared ping is allowed on the admin channel.
+    let ping = client
+        .admin_request("ping", json!({}), Duration::from_secs(3))
+        .await
+        .expect("admin ping");
+    assert!(ping.ok);
+    assert_eq!(ping.result.unwrap()["enrolment"], "admin");
+
+    controller.shutdown();
+    server_task.await.expect("join").expect("server cleanup");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kiosk_socket_rejects_admin_client_kind_and_admin_methods() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("kiosk.sock");
+    let handler = Arc::new(FakeHandler::new());
+    let journal = Arc::new(MemoryJournal::default());
+    let (controller, signal) = ShutdownController::new();
+    let server = UnixSocketServer::new(&socket_path);
+    let server_task = tokio::spawn(server.run(
+        Arc::clone(&handler) as Arc<dyn IpcHandler>,
+        Arc::clone(&journal) as Arc<dyn crate::JournalSink>,
+        signal,
+    ));
+    for _ in 0..200 {
+        if socket_path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let client = UnixIpcClient::new(&socket_path);
+    let rejected = client
+        .admin_request("lockdown_status", json!({}), Duration::from_secs(3))
+        .await;
+    assert!(rejected.is_err(), "admin client must not open kiosk socket");
+
+    // Even after a valid kiosk handshake, admin methods are refused by dispatch.
+    let resp = client
+        .request("lockdown_status", json!({}), Duration::from_secs(3))
+        .await
+        .expect("response");
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "unsupported_method");
+
+    // Async dispatch of kiosk-only methods still reaches the kiosk handler
+    // default (unsupported_method for admin-only, invalid params first).
+    let resp = dispatch_request_async(
+        handler.as_ref(),
+        Request {
+            id: "a".into(),
+            method: "lockdown_apply".into(),
+            params: json!({"kiosk_exe": "C:\\GGKiosk\\kiosk.exe"}),
+        },
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, "unsupported_method");
+    let resp = dispatch_request_async(
+        handler.as_ref(),
+        Request {
+            id: "b".into(),
+            method: "staff_unlock".into(),
+            params: json!({"email": "a@example.com", "password": "pw"}),
+        },
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, "unsupported_method");
+
+    controller.shutdown();
+    server_task.await.expect("join").expect("server cleanup");
 }

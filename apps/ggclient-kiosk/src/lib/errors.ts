@@ -106,3 +106,25 @@ export function describeLaunchError(error: CommandError, game: Game): LaunchFeed
 export function isSessionExpired(error: CommandError): boolean {
   return error.code === "session_expired" || error.code === "unauthorized" || error.code === "unauthorized_client";
 }
+
+/** Fallback for staff/maintenance failures without dedicated copy. */
+export const STAFF_UNAVAILABLE_MESSAGE = "Staff access is unavailable right now. Ask an administrator.";
+
+const STAFF_ERROR_COPY: Record<string, string> = {
+  invalid_credentials: "Email or password is incorrect.",
+  forbidden: "This staff account can't unlock this station.",
+  api_unreachable: "Can't reach GGDesk right now. Check the connection and try again.",
+  rate_limited: "Too many attempts. Wait a minute and try again.",
+  maintenance_active: "Maintenance access is already active.",
+  no_active_maintenance: "No maintenance session is active.",
+  lockdown_not_installed: "Kiosk lockdown isn't configured on this station.",
+};
+
+/**
+ * Maps staff IPC errors to friendly copy. Anything not explicitly named
+ * (agent_not_ready, unauthorized_client, unsupported_method, unknown codes,
+ * transport failures) collapses to one safe, non-technical message.
+ */
+export function describeStaffError(error: CommandError): string {
+  return STAFF_ERROR_COPY[error.code] ?? STAFF_UNAVAILABLE_MESSAGE;
+}

@@ -1,4 +1,4 @@
-# GGClient Agent (Phase 1 + auto-update) + GGDesk Kiosk
+# GGClient Agent (Phase 1 + auto-update + staff maintenance / kiosk lockdown)
 
 Rust Windows service / console agent for GGDesk client PCs (workspace version
 `0.2.0`). Phase 1 covers the agent foundation: device provisioning with
@@ -6,29 +6,39 @@ protected credential storage, heartbeating with backoff, `/device/me` state
 sync, the execute-once command pipeline and local authenticated IPC (including
 the cached `list_games` snapshot). The auto-update follow-up adds portable
 update checking/staging/swap core, an isolated agent update loop, Windows
-service restart orchestration and a tagged GitHub release workflow. The
+service restart orchestration and a tagged GitHub release workflow. The Phase 4
+and Phase 5 backend adds audited staff maintenance (API authorization, kiosk
+IPC `staff_unlock`/`staff_lock`/`get_lockdown_status`) and Windows kiosk
+lockdown (Assigned Access Shell Launcher, Keyboard Filter, Winlogon autologon,
+WTS logoff, relock reboot, admin-only IPC channel and `lockdown` CLI). The
 customer-facing kiosk app lives in `apps/ggclient-kiosk/` (its own Tauri 2 +
-React/TypeScript workspace, not a member of the root workspace). Game
-launching, the Tauri updater, staff access, offline enforcement, code signing
-and installers are later phases.
+React/TypeScript workspace, not a member of the root workspace). Host-side game
+monitoring/stop, the Tauri updater, offline enforcement, code signing and
+installers remain later phases.
+
+> **Verification status:** portable logic (API client, IPC, storage migration,
+> maintenance state machine, XML/PowerShell builders, validation) is tested on
+> Linux. All Windows OS operations for lockdown are written and compile-checked
+> for `x86_64-pc-windows-gnu` only and have **not been run on a real Windows
+> host**. See [Windows-only behavior not yet verified on Windows](#windows-only-behavior-not-yet-verified-on-windows).
 
 ## Workspace layout
 
 ```text
 GGClient/
 ├── Cargo.toml / Cargo.lock        workspace (Rust stable, edition 2021, version 0.2.0)
-├── apps/ggclient-agent/           binary: service/console host, provision, status, update-check, install
+├── apps/ggclient-agent/           binary: service/console host, provision, status, lockdown CLI, update-check, install
 ├── apps/ggclient-kiosk/           Tauri 2 + React/TS customer kiosk app (own workspace; see its README)
 ├── crates/
 │   ├── ggclient-api/              typed /api/v1/device client (reqwest + rustls)
-│   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, IPC handler, update loop
+│   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, kiosk/admin IPC handlers, update loop, lockdown/maintenance state machine
 │   ├── ggclient-agent-storage/    SQLite WAL state, migrations, token file, corruption recovery
 │   ├── ggclient-updater/          portable auto-update core: manifests, GitHub releases, SemVer, HTTPS policy, bounded download + SHA-256, staging, swap/rollback, restart orchestration
 │   ├── ggclient-ipc/              framing, dispatch, Unix dev socket, Windows named-pipe server
-│   └── ggclient-platform-windows/ DPAPI, state-dir ACL hardening, SCM service host, Windows restart helper, global mutex, hardware info
+│   └── ggclient-platform-windows/ DPAPI, state-dir ACL hardening, SCM service host + recovery, Windows restart helper, global mutex, hardware info, portable lockdown builders + Windows lockdown controller (Shell Launcher, WEKF, Net/LSA/WTS/shutdown)
 ├── .github/workflows/windows.yml  existing Windows CI (fmt, clippy, test, release build; unchanged)
 ├── .github/workflows/release.yml  tagged/manual Windows release build + SHA-256 asset + GitHub release
-└── docs/                          binding specification (read-only)
+└── docs/                          architecture, IPC contract, local state, API audit (binding specs)
 ```
 
 Portable crates build and are tested on Linux. Windows-only code is isolated
@@ -71,7 +81,7 @@ The release workflow (`.github/workflows/release.yml`) builds on
 `workflow_dispatch` runs with a `tag` input, generates
 `ggclient-agent.exe.sha256`, and publishes the executable and checksum asset
 with `softprops/action-gh-release@v2`. Agents and tags/commits are created by
-Dr. Eggbot, not by this workspace; the existing `windows.yml` workflow is
+the maintainer, not by this workspace; the existing `windows.yml` workflow is
 untouched.
 
 ## Configuration
@@ -138,6 +148,11 @@ token is absent from captured JSON logs and that `github_token` in
 | --- | --- |
 | `ggclient-agent provision` | Read a device token from stdin, validate it with `GET /device/me`, then persist the encrypted token, snapshot and assignments. Stop the running agent first; the single-instance guard prevents provisioning while it runs. |
 | `ggclient-agent status` | Send IPC `ping` and print the result as pretty JSON. Uses the Unix dev socket on Linux or the named pipe on Windows. |
+| `ggclient-agent lockdown status` | Admin IPC `lockdown_status`; print the full lockdown/maintenance status JSON. Requires elevation on Windows (`admin` pipe) or the same UID on Linux (`admin.sock`). |
+| `ggclient-agent lockdown apply --kiosk-exe <absolute .exe> [--maintenance-minutes <5..60>]` | Admin IPC `lockdown_apply`; install/repair kiosk lockdown. Minutes default to `15` (900 s); the CLI converts to the `maintenance_duration_s` range `300..3600`. `--kiosk-exe` must be an absolute Windows path ending in `.exe` with no `..`/quotes/control characters. |
+| `ggclient-agent lockdown remove` | Admin IPC `lockdown_remove`; restore snapshots, clear Shell Launcher and autologon/LSA secret, mark `inactive` (`reboot_required: true`). |
+| `ggclient-agent lockdown end-maintenance` | Admin IPC `end_maintenance`; end an authorized/active maintenance window and trigger relock (`{state: "relocking"}`), or return `no_active_maintenance` when idle. |
+| `ggclient-agent lockdown ...` errors | Clear errors for service not running, permission denied, timeout, unsupported platform/edition, invalid kiosk exe, lockdown not installed and maintenance active. |
 | `ggclient-agent update-check` | Check the configured update source (custom manifest or GitHub Releases latest stable), download + SHA-256 verify + stage a newer executable if available, and print exactly one JSON object. Never swaps/applies or restarts; there is no `--apply` flag. Exit code is `0` even when an update is available or a runtime/check error is recorded in `error`; nonzero only for hard configuration/startup errors. |
 | `ggclient-agent run` (alias `console`) | Run the agent in the foreground (Ctrl-C to stop). On Linux this is the development mode (Unix socket + `dev-secret-file` protector). |
 | `ggclient-agent service` | Windows Service entry point (SCM dispatcher). On Linux returns an explicit unsupported error. |
@@ -187,10 +202,12 @@ Start-Service GGClientAgent
 ```
 
 Service registration uses `sc.exe` with `GGClientAgent` (`GGClient Agent`
-display name) and `start= auto` (`"<exe path>" service` as binPath). SCM
-failure/recovery actions are not configured in Phase 1. Service mode relies on
-`%ProgramData%\GGClient\agent.toml` or `GGDESK_CONFIG`/environment overrides
-visible to the service account.
+display name) and `start= auto` (`"<exe path>" service` as binPath). Install
+also registers SCM recovery with
+`sc.exe failure GGClientAgent reset= 86400 actions= restart/5000/restart/10000/restart/30000`
+and `failureflag 1`, so the kiosk guard restarts after a crash. Service mode
+relies on `%ProgramData%\GGClient\agent.toml` or `GGDESK_CONFIG`/environment
+overrides visible to the service account.
 
 ## State directory
 
@@ -199,13 +216,14 @@ Overridable by `state_dir` or `GGDESK_STATE_DIR`.
 
 ```text
 state-dir/
-├── agent.db                  SQLite database (WAL while open; schema v1)
+├── agent.db                  SQLite database (WAL while open; schema v2 with lockdown_state)
 ├── agent.db-wal / -shm       SQLite WAL files while the agent is running
 ├── agent.db.broken-<UTC ts>  Corrupt database moved aside during recovery
 ├── device-token.dpapi        Protected token file: DPAPI ciphertext on Windows;
 │                             gated dev-secret-file ciphertext on Linux only
 ├── agent.lock                Single-instance lock file (Linux dev only; Windows uses Global\GGClient.Agent)
-├── agent.sock                Unix IPC socket (Linux dev only; removed on clean shutdown)
+├── agent.sock                Kiosk Unix IPC socket (Linux dev only; mode 0600; removed on clean shutdown)
+├── admin.sock                Admin Unix IPC socket (Linux dev only; mode 0600; same-UID check)
 ├── logs/
 │   ├── agent.YYYY-MM-DD.jsonl Rolling structured JSON logs (daily rotation, max_log_files retained)
 │   └── update-restart.jsonl  Windows detached restart helper structured JSONL (created during update apply)
@@ -224,11 +242,15 @@ into place; the backup is restored on swap or restart failure.
 
 `agent.db` stores the provisioning record, PC snapshot, game assignments,
 commands, ack outbox, `api_state` backoff counters, the local `journal` (audit
-of lifecycle/IPC/command events) and key-value metadata including
-`installation_id`. The raw device token is **never** stored in SQLite, config
-or logs; only the protected file contains ciphertext and only its fingerprint
-is shown/recorded. On Linux, the dev fallback writes its file with mode `0600`
-and logs a loud startup warning; it is not production protection.
+of lifecycle/IPC/command/maintenance events), key-value metadata including
+`installation_id`, and (schema v2) the single-row `lockdown_state` with
+policy/keyboard-filter snapshots and maintenance state. Existing v1 databases
+migrate in place preserving all rows. The raw device token is **never** stored
+in SQLite, config or logs; only the protected file contains ciphertext and only
+its fingerprint is shown/recorded. Staff passwords are never stored, journaled
+or logged, and the generated `GGKiosk` password is never persisted at all (see
+`docs/LOCAL_STATE.md`). On Linux, the dev fallback writes its file with mode
+`0600` and logs a loud startup warning; it is not production protection.
 
 On startup, a corrupt/unreadable database is moved to
 `agent.db.broken-<timestamp>` and a fresh database is created; the token file
@@ -342,6 +364,118 @@ the service as an account without `WRITE_DAC` on an existing directory) must
 fail with `state-directory ACL hardening failed ...`; `provision` exits
 nonzero, Windows `service` mode refuses to start, and in contrast
 `ggclient-agent.exe run` logs the error loudly and continues.
+
+## Kiosk lockdown, audited staff maintenance and admin CLI
+
+Full design and limitations: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §3.5,
+[`docs/IPC_CONTRACT.md`](docs/IPC_CONTRACT.md), and
+[`docs/LOCAL_STATE.md`](docs/LOCAL_STATE.md).
+
+### Requirements
+
+- **Windows edition:** Enterprise, EnterpriseS, EnterpriseEval, Education,
+  IoTEnterprise or IoTEnterpriseS (case-insensitive `EditionID`). Pro/Core/Home
+  and unknown editions are rejected with `unsupported_edition` before any
+  account/registry change is attempted. Linux development builds run the
+  portable paths and return `unsupported_platform` for mutating actions; status
+  reports `platform: "non_windows"`.
+- **Agent:** Windows service installed and provisioned (`install` /
+  `Start-Service GGClientAgent`); the API must be reachable for staff unlock.
+  The CLI must run elevated so it can open the admin pipe as SYSTEM/Builtin
+  Administrators and pass the agent-executable process check.
+- **Maintenance sign-in:** staff unlock authorizes an audited maintenance
+  window and removes autologon; it does **not** create a Windows account or
+  Windows session. Someone must sign in at the Windows sign-in screen with an
+  existing Windows account and Windows credentials (for example a local
+  administrator).
+- **Each PC needs kiosk and admin setup once:** the kiosk executable path must
+  be an absolute `.exe` path on that PC.
+
+### Operator setup
+
+```powershell
+# Elevated PowerShell, on a supported Windows edition.
+# 1. Provision the device (token via stdin; see Commands above).
+Get-Content .\device-token.txt -Raw | .\ggclient-agent.exe provision
+Remove-Item .\device-token.txt
+
+# 2. Install and start the agent service; install registers SCM crash recovery.
+.\ggclient-agent.exe install
+Start-Service GGClientAgent
+
+# 3. Apply kiosk lockdown. Default maintenance window is 15 minutes (900 s).
+.\ggclient-agent.exe lockdown apply --kiosk-exe "C:\GGKiosk\ggclient-kiosk.exe" --maintenance-minutes 15
+
+# 4. Inspect status; reboot when reboot_required is true (first Keyboard Filter
+#    enable may land in needs_reboot with keyboard_filter_pending).
+.\ggclient-agent.exe lockdown status
+Restart-Computer
+```
+
+Expected after reboot: Windows autologs on the standard local user `GGKiosk`;
+Assigned Access Shell Launcher starts only the kiosk executable; Keyboard
+Filter blocks `Ctrl+Alt+Del`, `Ctrl+Shift+Esc`, `Alt+Tab`, `Alt+F4` and
+`Win+L`; the agent reconciles startup (re-applies pending WEKF rules if
+needed). `lockdown status` returns state, snapshots present/pending flags,
+maintenance state/expiry, last apply/error and platform — never passwords.
+
+### Audited staff maintenance flow
+
+1. Kiosk calls IPC `staff_unlock {email, password, reason?}`. The agent calls
+   `POST /api/v1/device/staff-unlock` with `X-Device-Token`, the configured
+   `maintenance_duration_s`, and an 8 s timeout. The API verifies the active
+   user, password, active membership in the PC's tenant (and branch for
+   branch-scoped memberships) and permission `pcs.manage` or `devices.manage`
+   (owner/manager/technician allowed; cashier forbidden). Wrong/invalid/
+   inactive/missing/branch-mismatch => `401 invalid_credentials`; no permission
+   => `403 forbidden`; rate limit => `429 rate_limited`; network/5xx =>
+   `api_unreachable`. The API audits `device.staff_unlock` or
+   `device.staff_unlock.denied` with a reason category only, never the password,
+   and creates no auth session or token.
+2. On success the agent persists `authorized`, journals
+   `maintenance.unlock_requested`, and returns
+   `{authorization_id, staff_name, expires_at, duration_s, state:
+   "maintenance_pending"}` to the kiosk **before** the OS side effect. The
+   background worker sets `AutoAdminLogon=0`, logs off kiosk sessions, marks
+   the state `active`, journals `maintenance.started` and reports
+   `maintenance_event started` to the API.
+3. Staff sign in with an existing Windows account, perform maintenance, then
+   call `staff_lock` from the kiosk or run `ggclient-agent lockdown
+   end-maintenance` from an elevated shell. The window also expires on its own.
+4. Relock sets `AutoAdminLogon=1`, logs off non-kiosk interactive sessions,
+   journals/API-reports `relocked` or `expired`, clears the maintenance marker
+   **before** scheduling exactly one reboot. Startup reconciliation keeps an
+   unexpired window active (autologon remains off) and clears an expired or
+   interrupted `relocking` marker before rebooting, so it cannot boot-loop.
+
+`staff_lock` / `end_maintenance` while maintenance is idle returns
+`no_active_maintenance`; `staff_unlock` requires installed lockdown and idle
+maintenance (`lockdown_not_installed` / `maintenance_active` otherwise).
+`get_lockdown_status` returns only `lockdown_state`, `maintenance_state`,
+`maintenance_expires_at`, `kiosk_user`; admin methods are rejected on the kiosk
+channel and kiosk methods on the admin channel.
+
+### Remove, rollback and uninstall
+
+```powershell
+# Elevated PowerShell.
+.\ggclient-agent.exe lockdown remove   # restores Shell Launcher/policy/WEKF snapshots, disables autologon, clears LSA secret
+Restart-Computer
+
+# Full service removal if needed:
+Stop-Service GGClientAgent
+.\ggclient-agent.exe uninstall
+```
+
+`lockdown remove` marks `inactive` with `reboot_required: true`. Manual
+rollback is always possible for a local administrator: stop/remove the
+service, clear the Assigned Access Shell Launcher CSP and Winlogon
+`AutoAdminLogon` (and the LSA `DefaultPassword` secret if set), re-enable the
+Explorer shell, optionally remove `GGKiosk`, and reboot. Safe Mode/recovery/
+offline physical access is not blocked by this feature — use BitLocker,
+firmware passwords and physical controls. Local administrators are trusted and
+can undo lockdown. See the honest limitations list in `docs/ARCHITECTURE.md`
+§3.5.
 
 ## Auto-update and GitHub releases
 
@@ -498,7 +632,7 @@ generates `target/release/ggclient-agent.exe.sha256` with PowerShell
 publishes `ggclient-agent.exe` plus the checksum asset via
 `softprops/action-gh-release@v2` with `generate_release_notes: true` and
 `fail_on_unmatched_files: true`. No commits, pushes or tags are made from this
-workspace; Dr. Eggbot verifies, bumps/tags and pushes.
+workspace; the maintainer verifies, bumps/tags and pushes.
 
 ### Manual Windows verification steps
 
@@ -601,19 +735,28 @@ and the next cycle retries from persisted state.
 ### IPC
 
 - Protocol 1, 4-byte little-endian length prefix + UTF-8 JSON, 64 KiB frame cap.
-- Handshake: client sends `{"protocol":1,"client_kind":"kiosk"}`; server
-  replies `welcome`.
-- Phase 1 methods: only `ping` and `get_status`. All other methods return
-  `unsupported_method` and are never dispatched/executed. `get_status` returns
-  `agent_not_ready` unless provisioning and the protected token are readable.
-- Linux dev transport: Unix domain socket at `<state_dir>/agent.sock`, mode
-  `0600`; connections are accepted only when the peer UID matches the agent's
-  effective UID.
-- Windows transport: named pipe (default `\\.\pipe\ggclient-agent`), created
-  with a DACL allowing SYSTEM, Builtin Administrators and optionally the
-  configured `kiosk_sid`; each client's process image path is resolved and
-  checked against `kiosk_exe` when configured; rejected peers are journaled and
-  disconnected without a handshake. (Written for Windows; see untested list.)
+- Handshake: client sends `{"protocol":1,"client_kind":"kiosk"}` (existing
+  kiosk clients keep this default); the admin CLI sends `client_kind: "admin"`.
+  The server requires the kind matching its endpoint and rejects mismatches.
+- Kiosk channel: `ping`, `get_status`, `list_games`, `launch_game`,
+  `staff_unlock`, `staff_lock`, `get_lockdown_status`.
+- Admin channel: `ping`, `lockdown_status`, `lockdown_apply`, `lockdown_remove`,
+  `end_maintenance`. Admin methods on the kiosk channel and kiosk-only methods
+  on the admin channel return `unsupported_method`.
+- `get_status`/`get_lockdown_status` return `agent_not_ready` unless
+  provisioning and the protected token are readable; all parameter sets are
+  strict allowlisted DTOs (`deny_unknown_fields`, length/range checks).
+- Linux dev transport: Unix domain sockets `<state_dir>/agent.sock` (kiosk) and
+  `<state_dir>/admin.sock` (admin), mode `0600`; connections are accepted only
+  when the peer UID matches the agent's effective UID.
+- Windows transport: named pipes `\\.\pipe\ggclient-agent` (kiosk; DACL
+  allows SYSTEM, Builtin Administrators and kiosk SID) and
+  `\\.\pipe\ggclient-agent-admin` (DACL SYSTEM and Builtin Administrators
+  only). Each client's process image path is resolved and checked against the
+  kiosk executable (from persisted lockdown state when installed, else config)
+  or, on the admin pipe, the running agent executable. Rejected peers are
+  journaled and disconnected without a handshake. (Written for Windows; see
+  untested list.)
 
 ## Security invariants
 
@@ -633,7 +776,17 @@ and the next cycle retries from persisted state.
   the DPAPI-encrypted `device-token.dpapi` inherits that restricted DACL.
   Non-Windows builds log `harden_directory_acl` as a Windows-only no-op.
 - SQLite uses WAL mode, foreign keys, `busy_timeout`, and transactional
-  schema migrations via `PRAGMA user_version` (v1 matches `docs/LOCAL_STATE.md`).
+  schema migrations via `PRAGMA user_version` (current v2 matches
+  `docs/LOCAL_STATE.md`).
+- Staff passwords are never logged, audited, journaled, stored in SQLite or
+  included in `Debug`/IPC errors. The `GGKiosk` account password is generated
+  from the OS RNG, passed only to `NetUserSetInfo` and the LSA `DefaultPassword`
+  secret, and never persisted in SQLite/config/logs/journal or PowerShell
+  arguments. Denial journals/audit rows carry a reason category only.
+- The admin IPC channel is restricted to SYSTEM and Builtin Administrators and
+  the agent executable; the kiosk channel cannot call admin methods, and the
+  admin channel cannot call kiosk-only methods. `lockdown_apply` is confined to
+  an absolute `.exe` kiosk path; there is no generic exec/shell IPC method.
 - API base URL validation rejects embedded credentials, query strings,
   fragments and paths other than empty/`/api/v1`.
 - Update traffic is HTTPS-only except localhost dev HTTP, rejects embedded URL
@@ -668,21 +821,41 @@ and the next cycle retries from persisted state.
   Authenticode-sign `ggclient-agent.exe`; release integrity comes from the
   GitHub release `.sha256` asset verified by the agent. Downgrade installs are
   not implemented (only `latest > current` SemVer updates).
-- **`status` prints `ping` only.** `get_status` is implemented on the IPC
-  protocol/handler and covered by tests, but the CLI `status` subcommand
-  deliberately prints the `ping` result as required by the Phase 1 task.
-- **`sync_games` is the only executable command.** It updates cached
-  assignments from `/device/me`; it does not launch, install or monitor games.
-- **No game launch/monitoring, kiosk UI/Tauri update flow, staff access,
-  offline enforcement, Shell Launcher configuration, MSI/MSIX packaging or
-  installer.**
-- **No API changes, no .NET/C#/Electron artifacts.** `GGDesk/API`,
-  `GGDesk/Panel` and `reference/` were not modified by this work.
-- **Optional live smoke against the Python API + pgserver was not run** in
-  this phase; the binary was smoke-tested end to end against a local stub HTTP
-  server instead (see below).
+- **`status` prints `ping` only; `lockdown` subcommands print their full JSON
+  result.** `get_status` is implemented on the IPC protocol/handler and covered
+  by tests, but the CLI `status` subcommand deliberately prints the `ping`
+  result as required by the Phase 1 task.
+- **`sync_games` is the only device-command executable path.** Kiosk
+  `list_games`/`launch_game` exist separately; the agent still does not install,
+  monitor or stop games.
+- **Kiosk lockdown Windows OS behavior is implemented and cross-checked but
+  not exercised on a real Windows host.** Shell Launcher CSP/WMI, Keyboard
+  Filter/WEKF rules and feature enable, `NetUserAdd`/`NetUserSetInfo`, LSA
+  `DefaultPassword`, Winlogon autologon, WTS logoff, `InitiateSystemShutdownExW`
+  reboot, admin named-pipe DACL/process check, and admin CLI against a real
+  pipe are on the manual Windows verification list below. Portable builders,
+  XML escaping, snapshot codecs, path/edition validation, storage migration,
+  API client, IPC isolation, admin kiosk handlers and the maintenance state
+  machine (including startup reconciliation and expiry) are tested on Linux
+  with fake clock/controller/API.
+- **Lockdown limitations:** Safe Mode/recovery/offline physical access is not
+  blocked; local administrators are trusted (can undo lockdown, read/reset the
+  LSA secret or disable the service); staff maintenance needs existing real
+  Windows credentials at the sign-in screen; staff unlock requires a reachable
+  API (no offline unlock); apply/remove/relock can require reboots; first
+  Keyboard Filter enable may require one reboot before WEKF rules apply; the
+  kiosk UI for staff dialogs/status is separate work in `apps/ggclient-kiosk`.
+- **No host-side game monitoring/stop, Tauri updater kiosk flow, offline
+  enforcement, MSI/MSIX packaging or installer.**
+- **No .NET/C#/Electron artifacts.** The API gained the two device-token
+  endpoints (`POST /device/staff-unlock`, `POST /device/maintenance-event`);
+  `GGDesk/Panel`, Landing and `apps/ggclient-kiosk/**` were not modified by
+  this backend work.
+- **Optional live smoke against the Python API + pgserver was not run** with
+  the agent binary; the binary was smoke-tested end to end against a local
+  stub HTTP server instead, and the API routes are covered by pytest.
 - **Windows CI workflow is defined but has not run**, because the workspace
-  has not been committed/pushed. It will run only after Dr. Eggbot pushes it.
+  has not been committed/pushed. It will run after the maintainer pushes it.
 
 ## Windows-only behavior not yet verified on Windows
 
@@ -732,6 +905,18 @@ not verified until a Windows run/CI confirms it:
    PowerShell SHA-256 file generation, and `softprops/action-gh-release@v2`
    publication with `contents: write`. It has not run because no commit/tag
    was pushed by this workspace task.
+
+10. Kiosk lockdown Windows implementation: `LookupAccountNameW` SID lookup,
+    edition detection, `NetUserAdd`/`NetUserSetInfo` for `GGKiosk`, LSA
+    `DefaultPassword` store/clear, Winlogon autologon, `Client-KeyboardFilter`
+    feature enable (DISM / `Enable-WindowsOptionalFeature`), WEKF WMI rules and
+    snapshot restore, Shell Launcher WMI bridge apply/remove, WTS session
+    logoff, `InitiateSystemShutdownExW` reboot, agent startup reconciliation and
+    relock effects, admin pipe DACL (SYSTEM + Administrators only) and client
+    process check, and the `lockdown` CLI over a real Windows admin pipe. On
+    Linux only the portable builders/validators/snapshots/tests and a
+    cross-target compile check ran; non-Windows mutating actions report
+    `unsupported_platform`.
 
 ## Verification performed on Linux (Phase 1 + ACL + auto-update follow-up)
 
@@ -808,18 +993,24 @@ not verified until a Windows run/CI confirms it:
 
 1. Push and let `.github/workflows/windows.yml` run on `windows-latest`;
    resolve any Windows-native runtime failures. Tag a release or run
-   `.github/workflows/release.yml` via `workflow_dispatch` after Dr. Eggbot's
+   `.github/workflows/release.yml` via `workflow_dispatch` after a maintainer
    version bump/verification to verify the exe + `.sha256` publish path.
-2. Manually verify DPAPI, service install/start/stop/uninstall, named-pipe
-   status/DACL, process-path enforcement, global mutex, and the Windows
-   state-directory ACL checks above (`icacls`, inherited
+2. Manually verify DPAPI, service install/start/stop/uninstall + SCM recovery,
+   named-pipe status/DACL (kiosk and admin), process-path enforcement, global
+   mutex, and the Windows state-directory ACL checks above (`icacls`, inherited
    `device-token.dpapi`, standard-user `Access is denied`) on a Windows VM.
 3. Manually verify auto-update on a Windows VM: custom manifest and fork GitHub
    release staging via `update-check`, automatic service swap + detached
    `__restart-helper` stop/poll/start, and disabled-service rollback/restart
    with `logs/update-restart.jsonl` evidence. Add Authenticode code signing to
    the release workflow in a future task.
-4. Run an integration smoke against the real Python API + pgserver for
-   device provisioning/heartbeat/sync/ack.
-5. Phase 2: game launching/monitoring and host-side allowlist work; Phase 3:
-   Tauri kiosk + `launch_game`/session methods; later: offline enforcement.
+4. Manually verify kiosk lockdown end to end on a Windows Enterprise/Education
+   VM: edition gating, `lockdown apply/status/remove`, Shell Launcher autologon
+   into `GGKiosk`, WEKF shortcut blocking, staff unlock/active/expiry/manual
+   lock/relock reboot, startup reconciliation, admin pipe permission/process
+   checks, and rollback/uninstall.
+5. Run an integration smoke against the real Python API + pgserver for
+   device provisioning/heartbeat/sync/ack and staff-unlock/maintenance-event
+   authorization/audit (API routes themselves are covered by pytest).
+6. Host-side game monitoring/stop and session integration; kiosk UI wiring for
+   staff unlock/lockdown status; later: offline enforcement.

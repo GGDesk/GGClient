@@ -9,8 +9,9 @@ use std::time::Duration;
 #[cfg(not(windows))]
 use ggclient_agent_core::DevFileInstanceGuard;
 use ggclient_agent_core::{
-    lock_store, provision, run_agent, try_load_api, AgentIpcHandler, AgentRuntime, Clock, Config,
-    RandomJitter, RuntimeStatus, SharedStore, StoreJournalSink, SystemClock,
+    lock_store, provision, reconcile_startup, run_agent, run_maintenance_loop, try_load_api,
+    AdminIpcHandler, AgentIpcHandler, AgentRuntime, Clock, Config, LockdownController,
+    MaintenanceRuntime, RandomJitter, RuntimeStatus, SharedStore, StoreJournalSink, SystemClock,
 };
 use ggclient_agent_storage::{SecretProtector, StateStore};
 use ggclient_api::HttpDeviceApi;
@@ -25,6 +26,13 @@ use tracing_subscriber::EnvFilter;
 /// uses the configured named pipe instead.
 #[cfg(unix)]
 const DEV_IPC_SOCKET_FILENAME: &str = "agent.sock";
+/// Unix dev-mode admin socket name inside the state directory. Windows uses
+/// the admin named pipe (`DEFAULT_ADMIN_PIPE_NAME`).
+#[cfg(unix)]
+const DEV_ADMIN_SOCKET_FILENAME: &str = "admin.sock";
+/// Admin operations (lockdown apply/remove, WMI/PowerShell calls) can take a
+/// few minutes, so CLI admin requests use a longer timeout than kiosk IPC.
+const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
 const USAGE: &str = "\
 GGClient Agent
@@ -41,6 +49,15 @@ USAGE:
   ggclient-agent service       Run as the Windows Service (SCM entry point).
   ggclient-agent install       Register the Windows Service (admin; alias --install).
   ggclient-agent uninstall     Remove the Windows Service (admin; alias --uninstall).
+  ggclient-agent lockdown status
+                               Print kiosk lockdown/maintenance status (admin).
+  ggclient-agent lockdown apply --kiosk-exe <path> [--maintenance-minutes <n>]
+                               Install kiosk lockdown (admin; Windows only).
+                               --maintenance-minutes is 5..60 (default 15).
+  ggclient-agent lockdown remove
+                               Remove kiosk lockdown (admin; Windows only).
+  ggclient-agent lockdown end-maintenance
+                               End active staff maintenance and relock (admin).
   ggclient-agent help          Show this help.
 
 CONFIGURATION:
@@ -74,35 +91,275 @@ fn real_main() -> Result<(), String> {
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    if args.len() > 1 {
-        eprintln!("{USAGE}");
-        return Err("unexpected extra arguments".to_string());
-    }
-    let Some(command) = args.first().map(String::as_str) else {
+    if args.is_empty() {
         eprintln!("{USAGE}");
         std::process::exit(2);
+    }
+    let command = match parse_cli_args(&args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("{USAGE}");
+            return Err(message);
+        }
     };
     match command {
-        "provision" => block_on(cmd_provision()),
-        "status" => block_on(cmd_status()),
-        "update-check" => block_on(cmd_update_check()),
-        "run" | "console" => block_on(cmd_run()),
-        "service" => cmd_service(),
-        "install" | "--install" => cmd_install(),
-        "uninstall" | "--uninstall" => cmd_uninstall(),
-        "help" | "--help" | "-h" => {
+        CliCommand::Provision => block_on(cmd_provision()),
+        CliCommand::Status => block_on(cmd_status()),
+        CliCommand::UpdateCheck => block_on(cmd_update_check()),
+        CliCommand::Run => block_on(cmd_run()),
+        CliCommand::Service => cmd_service(),
+        CliCommand::Install => cmd_install(),
+        CliCommand::Uninstall => cmd_uninstall(),
+        CliCommand::Help => {
             println!("{USAGE}");
             Ok(())
         }
-        "version" | "--version" | "-V" => {
+        CliCommand::Version => {
             println!("ggclient-agent {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        other => {
-            eprintln!("{USAGE}");
-            Err(format!("unknown command: {other}"))
-        }
+        CliCommand::LockdownStatus
+        | CliCommand::LockdownApply { .. }
+        | CliCommand::LockdownRemove
+        | CliCommand::LockdownEndMaintenance => block_on(cmd_lockdown(command)),
     }
+}
+
+/// Parsed CLI command. Pure parsing keeps all argument validation unit-tested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliCommand {
+    Provision,
+    Status,
+    UpdateCheck,
+    Run,
+    Service,
+    Install,
+    Uninstall,
+    Help,
+    Version,
+    LockdownStatus,
+    LockdownApply {
+        kiosk_exe: String,
+        maintenance_duration_s: u32,
+    },
+    LockdownRemove,
+    LockdownEndMaintenance,
+}
+
+const DEFAULT_MAINTENANCE_MINUTES: u32 = 15;
+const MIN_MAINTENANCE_MINUTES: u32 = 5;
+const MAX_MAINTENANCE_MINUTES: u32 = 60;
+
+fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(command) = args.first().map(String::as_str) else {
+        return Err("missing command".to_string());
+    };
+    let rest = &args[1..];
+    let single = |parsed: CliCommand| -> Result<CliCommand, String> {
+        if rest.is_empty() {
+            Ok(parsed)
+        } else {
+            Err(format!("unexpected extra arguments for `{command}`"))
+        }
+    };
+    match command {
+        "provision" => single(CliCommand::Provision),
+        "status" => single(CliCommand::Status),
+        "update-check" => single(CliCommand::UpdateCheck),
+        "run" | "console" => single(CliCommand::Run),
+        "service" => single(CliCommand::Service),
+        "install" | "--install" => single(CliCommand::Install),
+        "uninstall" | "--uninstall" => single(CliCommand::Uninstall),
+        "help" | "--help" | "-h" => single(CliCommand::Help),
+        "version" | "--version" | "-V" => single(CliCommand::Version),
+        "lockdown" => parse_lockdown_args(rest),
+        other => Err(format!("unknown command: {other}")),
+    }
+}
+
+fn parse_lockdown_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(
+            "lockdown requires a subcommand: status, apply, remove, end-maintenance".into(),
+        );
+    };
+    let rest = &args[1..];
+    match action {
+        "status" => {
+            if rest.is_empty() {
+                Ok(CliCommand::LockdownStatus)
+            } else {
+                Err("unexpected extra arguments for `lockdown status`".into())
+            }
+        }
+        "remove" => {
+            if rest.is_empty() {
+                Ok(CliCommand::LockdownRemove)
+            } else {
+                Err("unexpected extra arguments for `lockdown remove`".into())
+            }
+        }
+        "end-maintenance" => {
+            if rest.is_empty() {
+                Ok(CliCommand::LockdownEndMaintenance)
+            } else {
+                Err("unexpected extra arguments for `lockdown end-maintenance`".into())
+            }
+        }
+        "apply" => parse_lockdown_apply_args(rest),
+        other => Err(format!("unknown lockdown subcommand: {other}")),
+    }
+}
+
+fn parse_lockdown_apply_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut kiosk_exe: Option<String> = None;
+    let mut maintenance_minutes: Option<u32> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let Some(value) = args.get(index + 1) else {
+            return Err(format!("missing value for `{flag}`"));
+        };
+        match flag {
+            "--kiosk-exe" => {
+                if kiosk_exe.is_some() {
+                    return Err("`--kiosk-exe` may only be specified once".into());
+                }
+                ggclient_ipc::validate_kiosk_exe_path(value)
+                    .map_err(|message| format!("invalid --kiosk-exe: {message}"))?;
+                kiosk_exe = Some(value.clone());
+            }
+            "--maintenance-minutes" => {
+                if maintenance_minutes.is_some() {
+                    return Err("`--maintenance-minutes` may only be specified once".into());
+                }
+                let minutes: u32 = value
+                    .parse()
+                    .map_err(|_| "--maintenance-minutes must be a whole number".to_string())?;
+                if !(MIN_MAINTENANCE_MINUTES..=MAX_MAINTENANCE_MINUTES).contains(&minutes) {
+                    return Err(format!(
+                        "--maintenance-minutes must be between {MIN_MAINTENANCE_MINUTES} and {MAX_MAINTENANCE_MINUTES}"
+                    ));
+                }
+                maintenance_minutes = Some(minutes);
+            }
+            other => return Err(format!("unknown option for `lockdown apply`: {other}")),
+        }
+        index += 2;
+    }
+    let kiosk_exe = kiosk_exe.ok_or_else(|| {
+        "`lockdown apply` requires --kiosk-exe <absolute path to .exe>".to_string()
+    })?;
+    let minutes = maintenance_minutes.unwrap_or(DEFAULT_MAINTENANCE_MINUTES);
+    Ok(CliCommand::LockdownApply {
+        kiosk_exe,
+        maintenance_duration_s: minutes * 60,
+    })
+}
+
+fn map_admin_transport_error(err: ggclient_ipc::IpcTransportError) -> String {
+    let text = err.to_string();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("permission")
+        || lower.contains("access is denied")
+        || lower.contains("os error 13")
+        || lower.contains("os error 5")
+    {
+        return "permission denied: run this command as an administrator".to_string();
+    }
+    if matches!(err, ggclient_ipc::IpcTransportError::Timeout) {
+        return "timed out waiting for the GGClient Agent admin IPC endpoint".to_string();
+    }
+    if lower.contains("no such file")
+        || lower.contains("os error 2")
+        || lower.contains("cannot find the file")
+        || lower.contains("connection refused")
+        || lower.contains("os error 111")
+    {
+        return "GGClient Agent is not running (admin IPC endpoint unavailable)".to_string();
+    }
+    format!("GGClient Agent admin IPC is unavailable: {text}")
+}
+
+fn map_admin_ipc_error(error: &ggclient_ipc::IpcError) -> String {
+    match error.code.as_str() {
+        "unsupported_platform" => "kiosk lockdown is only supported on Windows".to_string(),
+        "unsupported_edition" => format!("unsupported Windows edition: {}", error.message),
+        "lockdown_not_installed" => "kiosk lockdown is not installed on this PC".to_string(),
+        "invalid_kiosk_exe" => format!("invalid kiosk executable: {}", error.message),
+        "maintenance_active" => "end active maintenance before changing kiosk lockdown".to_string(),
+        "no_active_maintenance" => "no maintenance window is active".to_string(),
+        "invalid_request" => error.message.clone(),
+        _ => format!("{}: {}", error.code, error.message),
+    }
+}
+
+async fn send_admin_request(
+    config: &Config,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    #[cfg(unix)]
+    let response = {
+        let path = config.state_dir().join(DEV_ADMIN_SOCKET_FILENAME);
+        let client = ggclient_ipc::unix::UnixIpcClient::new(path);
+        client
+            .admin_request(method, params, ADMIN_REQUEST_TIMEOUT)
+            .await
+    };
+    #[cfg(windows)]
+    let response = {
+        let client = ggclient_ipc::windows_pipe::WindowsPipeClient::new(
+            ggclient_ipc::DEFAULT_ADMIN_PIPE_NAME,
+        );
+        client
+            .admin_request(method, params, ADMIN_REQUEST_TIMEOUT)
+            .await
+    };
+    let response = response.map_err(map_admin_transport_error)?;
+    if response.ok {
+        Ok(response.result.unwrap_or(serde_json::Value::Null))
+    } else if let Some(error) = response.error {
+        Err(map_admin_ipc_error(&error))
+    } else {
+        Err("GGClient Agent returned an invalid admin IPC response".to_string())
+    }
+}
+
+async fn cmd_lockdown(command: CliCommand) -> Result<(), String> {
+    let config = load_config()?;
+    let result = match command {
+        CliCommand::LockdownStatus => {
+            send_admin_request(&config, "lockdown_status", json!({})).await?
+        }
+        CliCommand::LockdownApply {
+            kiosk_exe,
+            maintenance_duration_s,
+        } => {
+            send_admin_request(
+                &config,
+                "lockdown_apply",
+                json!({
+                    "kiosk_exe": kiosk_exe,
+                    "maintenance_duration_s": maintenance_duration_s,
+                }),
+            )
+            .await?
+        }
+        CliCommand::LockdownRemove => {
+            send_admin_request(&config, "lockdown_remove", json!({})).await?
+        }
+        CliCommand::LockdownEndMaintenance => {
+            send_admin_request(&config, "end_maintenance", json!({})).await?
+        }
+        _ => return Err("internal error: not a lockdown command".to_string()),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&result)
+            .map_err(|err| format!("failed to format admin result: {err}"))?
+    );
+    Ok(())
 }
 
 fn block_on<F>(future: F) -> Result<(), String>
@@ -472,7 +729,7 @@ where
     let runtime = AgentRuntime::new(
         config.clone(),
         Arc::clone(&store),
-        api,
+        api.clone(),
         Arc::clone(&protector),
         Arc::clone(&clock),
         Arc::new(RandomJitter),
@@ -480,36 +737,113 @@ where
         Arc::clone(&status),
     )
     .with_update(updater, restarter);
-    let handler: Arc<dyn IpcHandler> = Arc::new(AgentIpcHandler::new(
+    #[cfg(windows)]
+    let lockdown_controller: Arc<dyn LockdownController> =
+        Arc::new(ggclient_platform_windows::WindowsLockdownController);
+    #[cfg(not(windows))]
+    let lockdown_controller: Arc<dyn LockdownController> =
+        Arc::new(ggclient_platform_windows::UnsupportedLockdownController);
+    match reconcile_startup(
+        &store,
+        clock.as_ref(),
+        lockdown_controller.as_ref(),
+        api.as_deref(),
+    )
+    .await
+    {
+        Ok(report) => {
+            if report.expired_relocked
+                || report.maintenance_kept_active
+                || !report.actions.is_empty()
+            {
+                tracing::info!(
+                    expired_relocked = report.expired_relocked,
+                    maintenance_kept_active = report.maintenance_kept_active,
+                    actions = ?report.actions,
+                    "lockdown startup reconciliation completed"
+                );
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "lockdown startup reconciliation failed"),
+    }
+    let (maintenance, maintenance_worker) = MaintenanceRuntime::new(
         Arc::clone(&store),
-        Arc::clone(&protector),
-        Arc::clone(&status),
-        Arc::new(config.clone()),
         Arc::clone(&clock),
+        Arc::clone(&lockdown_controller),
+        api.clone(),
+    );
+    let handler: Arc<dyn IpcHandler> = Arc::new(
+        AgentIpcHandler::new(
+            Arc::clone(&store),
+            Arc::clone(&protector),
+            Arc::clone(&status),
+            Arc::new(config.clone()),
+            Arc::clone(&clock),
+        )
+        .with_maintenance(maintenance.clone()),
+    );
+    let admin_handler: Arc<dyn IpcHandler> = Arc::new(AdminIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        Arc::clone(&lockdown_controller),
+        maintenance.clone(),
     ));
     let journal: Arc<dyn JournalSink> = Arc::new(StoreJournalSink::new(Arc::clone(&store)));
+    let admin_journal: Arc<dyn JournalSink> = Arc::new(StoreJournalSink::new(Arc::clone(&store)));
 
     let (controller, signal) = ShutdownController::new();
     let mut agent_task = tokio::spawn(run_agent(runtime, signal.clone()));
+    let mut maintenance_loop_task =
+        tokio::spawn(run_maintenance_loop(maintenance.clone(), signal.clone()));
+    let mut maintenance_worker_task = tokio::spawn(maintenance_worker.run(signal.clone()));
+    let (effective_kiosk_exe, effective_kiosk_sid) = {
+        let guard = lock_store(&store);
+        match guard.lockdown_state() {
+            Ok(Some(record)) if record.installed => (
+                record.kiosk_exe.or_else(|| config.kiosk_exe.clone()),
+                record.kiosk_sid.or_else(|| config.kiosk_sid.clone()),
+            ),
+            _ => (config.kiosk_exe.clone(), config.kiosk_sid.clone()),
+        }
+    };
     #[cfg(unix)]
-    let mut ipc_task = {
+    let (mut ipc_task, mut admin_task) = {
         let socket_path = state_dir.join(DEV_IPC_SOCKET_FILENAME);
+        let admin_socket_path = state_dir.join(DEV_ADMIN_SOCKET_FILENAME);
         let server = ggclient_ipc::unix::UnixSocketServer::new(socket_path);
+        let admin_server = ggclient_ipc::unix::UnixSocketServer::new(admin_socket_path);
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
             state_dir = %state_dir.display(),
             transport = "unix-socket-dev",
             provisioned = lock_store(&store).provisioning().ok().flatten().is_some(),
+            kiosk_exe_configured = effective_kiosk_exe.is_some(),
+            kiosk_sid_configured = effective_kiosk_sid.is_some(),
             "GGClient Agent starting"
         );
-        tokio::spawn(async move { server.run(handler, journal, signal).await })
+        let kiosk_signal = signal.clone();
+        let kiosk_task =
+            tokio::spawn(async move { server.run(handler, journal, kiosk_signal).await });
+        let admin_signal = signal.clone();
+        let admin_task = tokio::spawn(async move {
+            admin_server
+                .run(admin_handler, admin_journal, admin_signal)
+                .await
+        });
+        (kiosk_task, admin_task)
     };
     #[cfg(windows)]
-    let mut ipc_task = {
+    let (mut ipc_task, mut admin_task) = {
+        let allowed_exe = effective_kiosk_exe.as_ref().map(PathBuf::from);
         let server = ggclient_ipc::windows_pipe::WindowsPipeServer::new(
             config.pipe_name(),
-            config.kiosk_exe.as_ref().map(PathBuf::from),
-            config.kiosk_sid.clone(),
+            allowed_exe,
+            effective_kiosk_sid.clone(),
+        );
+        let admin_exe = std::env::current_exe().ok();
+        let admin_server = ggclient_ipc::windows_pipe::WindowsPipeServer::new_admin(
+            ggclient_ipc::DEFAULT_ADMIN_PIPE_NAME,
+            admin_exe,
         );
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
@@ -518,7 +852,16 @@ where
             provisioned = lock_store(&store).provisioning().ok().flatten().is_some(),
             "GGClient Agent starting"
         );
-        tokio::spawn(async move { server.run(handler, journal, signal).await })
+        let kiosk_signal = signal.clone();
+        let kiosk_task =
+            tokio::spawn(async move { server.run(handler, journal, kiosk_signal).await });
+        let admin_signal = signal.clone();
+        let admin_task = tokio::spawn(async move {
+            admin_server
+                .run(admin_handler, admin_journal, admin_signal)
+                .await
+        });
+        (kiosk_task, admin_task)
     };
 
     let mut failure: Option<String> = None;
@@ -535,6 +878,15 @@ where
                     Err(err) => format!("IPC server task failed: {err}"),
                 };
                 tracing::error!(error = %message, "IPC server stopped");
+                failure = Some(message);
+            }
+            result = &mut admin_task => {
+                let message = match result {
+                    Ok(Ok(())) => "admin IPC server exited unexpectedly".to_string(),
+                    Ok(Err(err)) => format!("admin IPC server failed: {err}"),
+                    Err(err) => format!("admin IPC server task failed: {err}"),
+                };
+                tracing::error!(error = %message, "admin IPC server stopped");
                 failure = Some(message);
             }
             result = &mut agent_task => {
@@ -560,6 +912,15 @@ where
         if !ipc_task.is_finished() {
             let _ = (&mut ipc_task).await;
         }
+        if !admin_task.is_finished() {
+            let _ = (&mut admin_task).await;
+        }
+        if !maintenance_loop_task.is_finished() {
+            let _ = (&mut maintenance_loop_task).await;
+        }
+        if !maintenance_worker_task.is_finished() {
+            let _ = (&mut maintenance_worker_task).await;
+        }
     };
     if tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(wait_agent, wait_ipc);
@@ -570,6 +931,9 @@ where
         tracing::warn!("graceful shutdown timed out; aborting remaining tasks");
         agent_task.abort();
         ipc_task.abort();
+        admin_task.abort();
+        maintenance_loop_task.abort();
+        maintenance_worker_task.abort();
     }
     drop(_instance_lock);
     match failure {
@@ -786,5 +1150,216 @@ mod tests {
         assert!(value["error"].is_null());
         assert_eq!(std::fs::read(&expected_staged).unwrap(), exe);
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    fn parse(words: &[&str]) -> Result<CliCommand, String> {
+        let args: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+        parse_cli_args(&args)
+    }
+
+    #[test]
+    fn lockdown_cli_parses_status_remove_and_end_maintenance() {
+        assert_eq!(
+            parse(&["lockdown", "status"]).unwrap(),
+            CliCommand::LockdownStatus
+        );
+        assert_eq!(
+            parse(&["lockdown", "remove"]).unwrap(),
+            CliCommand::LockdownRemove
+        );
+        assert_eq!(
+            parse(&["lockdown", "end-maintenance"]).unwrap(),
+            CliCommand::LockdownEndMaintenance
+        );
+        for bad in [
+            vec!["lockdown"],
+            vec!["lockdown", "status", "extra"],
+            vec!["lockdown", "remove", "--force"],
+            vec!["lockdown", "end-maintenance", "now"],
+            vec!["lockdown", "explode"],
+            vec!["lockdown", "apply"],
+            vec!["lockdown", "apply", "--kiosk-exe"],
+            vec![
+                "lockdown",
+                "apply",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\kiosk.exe",
+                "--extra",
+                "1",
+            ],
+            vec!["lockdown", "apply", "--kiosk-exe", "relative\\kiosk.exe"],
+            vec!["lockdown", "apply", "--kiosk-exe", "C:\\GGKiosk\\kiosk.bat"],
+            vec![
+                "lockdown",
+                "apply",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\..\\kiosk.exe",
+            ],
+            vec!["lockdown", "apply", "--maintenance-minutes", "15"],
+            vec![
+                "lockdown",
+                "apply",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\kiosk.exe",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\kiosk.exe",
+            ],
+            vec![
+                "lockdown",
+                "apply",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\kiosk.exe",
+                "--maintenance-minutes",
+            ],
+            vec![
+                "lockdown",
+                "apply",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\kiosk.exe",
+                "--maintenance-minutes",
+                "abc",
+            ],
+            vec![
+                "lockdown",
+                "apply",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\kiosk.exe",
+                "--maintenance-minutes",
+                "4",
+            ],
+            vec![
+                "lockdown",
+                "apply",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\kiosk.exe",
+                "--maintenance-minutes",
+                "61",
+            ],
+            vec![
+                "lockdown",
+                "apply",
+                "--kiosk-exe",
+                "C:\\GGKiosk\\kiosk.exe",
+                "--maintenance-minutes",
+                "5",
+                "--maintenance-minutes",
+                "10",
+            ],
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn lockdown_cli_apply_defaults_and_bounds_maintenance_minutes() {
+        assert_eq!(
+            parse(&["lockdown", "apply", "--kiosk-exe", "C:\\GGKiosk\\kiosk.exe"]).unwrap(),
+            CliCommand::LockdownApply {
+                kiosk_exe: "C:\\GGKiosk\\kiosk.exe".into(),
+                maintenance_duration_s: 900,
+            }
+        );
+        for (minutes, seconds) in [("5", 300u32), ("15", 900), ("60", 3600)] {
+            assert_eq!(
+                parse(&[
+                    "lockdown",
+                    "apply",
+                    "--kiosk-exe",
+                    "C:\\GGKiosk\\kiosk.exe",
+                    "--maintenance-minutes",
+                    minutes,
+                ])
+                .unwrap(),
+                CliCommand::LockdownApply {
+                    kiosk_exe: "C:\\GGKiosk\\kiosk.exe".into(),
+                    maintenance_duration_s: seconds,
+                }
+            );
+        }
+        // Option order does not matter.
+        assert_eq!(
+            parse(&[
+                "lockdown",
+                "apply",
+                "--maintenance-minutes",
+                "20",
+                "--kiosk-exe",
+                "c:/Apps/Kiosk.EXE",
+            ])
+            .unwrap(),
+            CliCommand::LockdownApply {
+                kiosk_exe: "c:/Apps/Kiosk.EXE".into(),
+                maintenance_duration_s: 1200,
+            }
+        );
+    }
+
+    #[test]
+    fn existing_cli_commands_remain_strict_and_usage_lists_lockdown() {
+        assert_eq!(parse(&["provision"]).unwrap(), CliCommand::Provision);
+        assert_eq!(parse(&["status"]).unwrap(), CliCommand::Status);
+        assert_eq!(parse(&["update-check"]).unwrap(), CliCommand::UpdateCheck);
+        assert_eq!(parse(&["run"]).unwrap(), CliCommand::Run);
+        assert_eq!(parse(&["console"]).unwrap(), CliCommand::Run);
+        assert_eq!(parse(&["service"]).unwrap(), CliCommand::Service);
+        assert_eq!(parse(&["install"]).unwrap(), CliCommand::Install);
+        assert_eq!(parse(&["--install"]).unwrap(), CliCommand::Install);
+        assert_eq!(parse(&["uninstall"]).unwrap(), CliCommand::Uninstall);
+        assert_eq!(parse(&["help"]).unwrap(), CliCommand::Help);
+        assert_eq!(parse(&["version"]).unwrap(), CliCommand::Version);
+        assert!(parse(&["status", "extra"]).is_err());
+        assert!(parse(&["run", "--flag"]).is_err());
+        assert!(parse(&["nope"]).is_err());
+        assert!(parse(&[]).is_err());
+        for expected in [
+            "lockdown status",
+            "lockdown apply --kiosk-exe",
+            "--maintenance-minutes",
+            "lockdown remove",
+            "lockdown end-maintenance",
+        ] {
+            assert!(USAGE.contains(expected), "USAGE missing {expected}");
+        }
+    }
+
+    #[test]
+    fn admin_cli_errors_are_actionable() {
+        let permission = ggclient_ipc::IpcTransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Access is denied",
+        ));
+        assert!(map_admin_transport_error(permission).contains("permission denied"));
+        let missing = ggclient_ipc::IpcTransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No such file or directory",
+        ));
+        assert!(map_admin_transport_error(missing).contains("not running"));
+        assert!(
+            map_admin_transport_error(ggclient_ipc::IpcTransportError::Timeout)
+                .contains("timed out")
+        );
+        assert_eq!(
+            map_admin_ipc_error(&ggclient_ipc::IpcError::new(
+                "unsupported_platform",
+                "non-windows"
+            )),
+            "kiosk lockdown is only supported on Windows"
+        );
+        assert!(
+            map_admin_ipc_error(&ggclient_ipc::IpcError::new("unsupported_edition", "Core"))
+                .contains("Core")
+        );
+        assert!(
+            map_admin_ipc_error(&ggclient_ipc::IpcError::new("lockdown_not_installed", "x"))
+                .contains("not installed")
+        );
+        assert!(
+            map_admin_ipc_error(&ggclient_ipc::IpcError::new("maintenance_active", "x"))
+                .contains("end active maintenance")
+        );
+        assert!(
+            map_admin_ipc_error(&ggclient_ipc::IpcError::new("no_active_maintenance", "x"))
+                .contains("no maintenance window")
+        );
     }
 }

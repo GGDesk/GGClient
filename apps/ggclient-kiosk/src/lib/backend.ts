@@ -1,4 +1,15 @@
-import type { AgentStatus, Customer, Game, KioskBackend, LoginArgs, LaunchArgs } from "./types";
+import type {
+  AgentStatus,
+  Customer,
+  Game,
+  KioskBackend,
+  LaunchArgs,
+  LockdownStatus,
+  LoginArgs,
+  StaffLockResult,
+  StaffUnlockArgs,
+  StaffUnlockResult,
+} from "./types";
 import { toCommandError } from "./errors";
 import { MockBackend } from "./mock";
 
@@ -73,6 +84,25 @@ class TauriBackend implements KioskBackend {
       game_id: args.game_id,
       installation_id: args.installation_id,
     });
+  }
+
+  staffUnlock(args: StaffUnlockArgs): Promise<StaffUnlockResult> {
+    const reason = args.reason?.trim();
+    return this.invoke("staff_unlock", {
+      email: args.email,
+      password: args.password,
+      // Send `null` rather than a key with `undefined` so the agent always
+      // receives the strict `{ email, password, reason? }` shape.
+      reason: reason ? reason : null,
+    });
+  }
+
+  staffLock(): Promise<StaffLockResult> {
+    return this.invoke("staff_lock");
+  }
+
+  getLockdownStatus(): Promise<LockdownStatus> {
+    return this.invoke("get_lockdown_status");
   }
 }
 

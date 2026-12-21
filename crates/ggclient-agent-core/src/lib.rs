@@ -9,9 +9,12 @@ pub mod error;
 pub mod heartbeat;
 pub mod instance;
 pub mod launch;
+pub mod lockdown;
 pub mod status;
 pub mod time;
 
+#[cfg(test)]
+mod lockdown_tests;
 #[cfg(test)]
 mod tests;
 
@@ -39,7 +42,14 @@ pub use launch::{
     check_install, parse_launch_args, GameLauncher, InstallCheck, LaunchArgsError, LaunchError,
     LaunchReceipt, LaunchSpec, SystemLauncher,
 };
-pub use status::{AgentIpcHandler, StoreJournalSink};
+pub use lockdown::{
+    admin_lockdown_status, apply_lockdown, begin_end_maintenance, begin_staff_lock,
+    begin_staff_unlock, lockdown_status_for_kiosk, maintenance_tick, reconcile_startup,
+    remove_lockdown, run_maintenance_loop, ApplyLockdownOutcome, ApplyLockdownSpec,
+    DetectionReport, LockdownController, LockdownError, MaintenanceRuntime, MaintenanceWorker,
+    RelockReason, RemoveLockdownOutcome, StartupReport,
+};
+pub use status::{AdminIpcHandler, AgentIpcHandler, StoreJournalSink};
 pub use time::{
     apply_jitter, iso, parse_iso, Clock, FixedJitter, Jitter, RandomJitter, RuntimeStatus,
     SystemClock,

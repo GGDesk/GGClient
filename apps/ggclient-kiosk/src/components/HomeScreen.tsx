@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AgentStatus, CommandError, Customer, Game, KioskBackend } from "../lib/types";
+import type { AgentStatus, CommandError, Customer, Game, KioskBackend, StaffUnlockResult } from "../lib/types";
 import { describeLaunchError, isSessionExpired, toCommandError } from "../lib/errors";
 import { firstName, greetingForNow, initials, normalizeCustomer, walletDisplay } from "../lib/format";
 import { Brand } from "./Brand";
 import { GameBackdrop, GameThumb } from "./GameArtwork";
 import { StageNotice, StageSkeleton } from "./GameStates";
+import { StaffAccessDialog } from "./StaffAccessDialog";
 import { StatusPill, healthCopy } from "./StatusPill";
 import { Toast, type ToastData } from "./Toast";
 import {
   ClockIcon,
   GamepadIcon,
+  LockIcon,
   LogOutIcon,
   MonitorIcon,
   PlayIcon,
@@ -73,6 +75,7 @@ interface HomeScreenProps {
   onCustomerUpdate: (customer: Customer) => void;
   onSessionExpired: () => void;
   onLoggedOut: () => void;
+  onStaffUnlocked: (result: StaffUnlockResult) => void;
 }
 
 export function HomeScreen({
@@ -81,12 +84,14 @@ export function HomeScreen({
   onCustomerUpdate,
   onSessionExpired,
   onLoggedOut,
+  onStaffUnlocked,
 }: HomeScreenProps) {
   const [agent, setAgent] = useState<Loadable<AgentStatus>>({ data: null, loading: true, error: null });
   const [games, setGames] = useState<Loadable<Game[]>>({ data: null, loading: true, error: null });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [staffOpen, setStaffOpen] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
 
   const mountedRef = useRef(true);
@@ -217,6 +222,18 @@ export function HomeScreen({
     onLoggedOut();
   }
 
+  const closeStaffDialog = useCallback(() => {
+    setStaffOpen(false);
+  }, []);
+
+  const handleStaffUnlocked = useCallback(
+    (result: StaffUnlockResult) => {
+      setStaffOpen(false);
+      onStaffUnlocked(result);
+    },
+    [onStaffUnlocked],
+  );
+
   const stationName = (agent.data?.station_name ?? "").trim() || "GGDesk Station";
   const stationStatus: AgentStatus | null =
     agent.data ?? (agent.error ? { station_name: stationName, status: "offline" } : null);
@@ -286,6 +303,17 @@ export function HomeScreen({
               </span>
               <StatusPill status={stationStatus} loading={statusLoading} />
             </div>
+
+            <button
+              type="button"
+              className="staff-button"
+              onClick={() => setStaffOpen(true)}
+              aria-haspopup="dialog"
+              title="Staff access for maintenance"
+            >
+              <LockIcon className="staff-button__icon" />
+              <span>Staff</span>
+            </button>
           </div>
 
           <div className="topbar__right">
@@ -475,6 +503,10 @@ export function HomeScreen({
 
         <Toast toast={toast} onDismiss={dismissToast} />
       </div>
+
+      {staffOpen ? (
+        <StaffAccessDialog backend={backend} onClose={closeStaffDialog} onUnlocked={handleStaffUnlocked} />
+      ) : null}
     </div>
   );
 }

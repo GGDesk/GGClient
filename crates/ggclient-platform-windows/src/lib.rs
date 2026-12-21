@@ -10,16 +10,22 @@ use serde_json::{json, Value};
 
 pub mod acl;
 pub mod hardware;
+pub mod lockdown;
 pub mod protector;
 pub mod restart;
 
 #[cfg(windows)]
 pub mod instance;
 #[cfg(windows)]
+pub mod lockdown_windows;
+#[cfg(windows)]
 pub mod service;
 
 pub use acl::{harden_directory_acl, AclError};
 pub use hardware::hardware_info;
+pub use lockdown::UnsupportedLockdownController;
+#[cfg(windows)]
+pub use lockdown_windows::WindowsLockdownController;
 pub use protector::DpapiProtector;
 pub use restart::{
     parse_sc_query_state, restart_agent_service, run_restart_helper, PlatformServiceRestarter,

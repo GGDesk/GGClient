@@ -163,7 +163,12 @@ fn run_sc(args: &[&str]) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Registers `ggclient-agent.exe service` with SCM (`start= auto`).
+/// SCM recovery configuration installed with the service: restart on failure
+/// with 5s then 10s then 30s delays, resetting the failure count daily.
+pub const SERVICE_RECOVERY_ACTIONS: &str = "restart/5000/restart/10000/restart/30000";
+
+/// Registers `ggclient-agent.exe service` with SCM (`start= auto`) and
+/// configures automatic recovery so the kiosk guard restarts after a crash.
 pub fn install_service(binary_path: &Path) -> Result<(), PlatformError> {
     let bin_path = format!("\"{}\" service", binary_path.display());
     run_sc(&[
@@ -175,7 +180,17 @@ pub fn install_service(binary_path: &Path) -> Result<(), PlatformError> {
         "auto",
         "DisplayName=",
         SERVICE_DISPLAY_NAME,
-    ])
+    ])?;
+    run_sc(&[
+        "failure",
+        SERVICE_NAME,
+        "reset=",
+        "86400",
+        "actions=",
+        SERVICE_RECOVERY_ACTIONS,
+    ])?;
+    run_sc(&["failureflag", SERVICE_NAME, "1"])?;
+    Ok(())
 }
 
 /// Stops (best effort) and deletes the service registration.

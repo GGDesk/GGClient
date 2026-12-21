@@ -1,4 +1,4 @@
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub const V1_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -110,4 +110,35 @@ CREATE INDEX IF NOT EXISTS ix_command_outbox_pending ON command_outbox (acked_at
 CREATE INDEX IF NOT EXISTS ix_journal_created_at ON journal (created_at);
 
 INSERT OR IGNORE INTO api_state (singleton) VALUES (1);
+"#;
+
+/// Schema v2 adds the singleton lockdown/maintenance record and the admin
+/// audit journal events. No secrets (passwords, tokens) are stored here.
+pub const V2_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS lockdown_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    installed INTEGER NOT NULL DEFAULT 0,
+    lockdown_state TEXT NOT NULL DEFAULT 'inactive'
+        CHECK (lockdown_state IN ('inactive', 'installed', 'needs_reboot', 'error')),
+    kiosk_user TEXT,
+    kiosk_sid TEXT,
+    kiosk_exe TEXT,
+    maintenance_duration_s INTEGER,
+    policy_snapshot_json TEXT,
+    keyboard_filter_snapshot_json TEXT,
+    reboot_required INTEGER NOT NULL DEFAULT 0,
+    maintenance_state TEXT NOT NULL DEFAULT 'idle'
+        CHECK (maintenance_state IN ('idle', 'authorized', 'active', 'relocking')),
+    maintenance_authorization_id TEXT,
+    maintenance_staff_user_id TEXT,
+    maintenance_staff_name TEXT,
+    maintenance_expires_at TEXT,
+    maintenance_started_at TEXT,
+    maintenance_reason TEXT,
+    keyboard_filter_pending INTEGER NOT NULL DEFAULT 0,
+    last_applied_at TEXT,
+    last_applied_actions_json TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
 "#;

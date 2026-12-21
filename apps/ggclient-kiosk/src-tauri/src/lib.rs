@@ -3,11 +3,14 @@
 //! Security posture:
 //! - The customer access token lives only in managed in-memory state. It is
 //!   never written to disk, logged, or returned to the webview.
-//! - The password is forwarded once to the API login endpoint and never logged,
-//!   stored or echoed back.
-//! - The only IPC methods the frontend can trigger are the six commands below.
-//!   Game/installation identifiers are validated here before being sent to the
-//!   local agent; the kiosk never sends or receives filesystem paths.
+//! - Customer and staff passwords are forwarded once to the agent and never
+//!   logged, stored or echoed back. The staff password is dropped as soon as
+//!   the one-shot `staff_unlock` IPC request settles.
+//! - The only IPC methods the frontend can trigger are the nine commands below.
+//!   Game/installation identifiers and staff fields are validated here before
+//!   being sent to the local agent; the kiosk never sends or receives
+//!   filesystem paths. Staff IPC errors are re-worded here so raw agent
+//!   messages, paths or stack traces never reach the webview.
 
 use std::sync::Mutex;
 #[cfg(unix)]
@@ -33,8 +36,12 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_IDENTIFIER_CHARS: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
+const MAX_STAFF_EMAIL_CHARS: usize = 255;
+const MAX_STAFF_PASSWORD_BYTES: usize = 256;
+const MAX_MAINTENANCE_REASON_CHARS: usize = 200;
 const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_TOKEN_BYTES: usize = 4096;
+const STAFF_UNAVAILABLE_MESSAGE: &str = "Staff access is unavailable right now. Ask an administrator.";
 
 /// Typed error returned to the webview as `{ code, message }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -224,6 +231,82 @@ struct AgentGame {
 #[derive(Serialize)]
 struct AgentGames {
     games: Vec<AgentGame>,
+}
+
+// Local staff-maintenance DTOs. These intentionally mirror the agent's
+// `staff_unlock` / `staff_lock` / `get_lockdown_status` wire shapes without
+// depending on exported root-crate type names.
+
+#[derive(Serialize)]
+struct StaffUnlockRequest<'a> {
+    email: &'a str,
+    password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct StaffUnlockResultWire {
+    authorization_id: String,
+    staff_name: String,
+    expires_at: String,
+    duration_s: u64,
+    state: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct StaffUnlockResult {
+    authorization_id: String,
+    staff_name: String,
+    expires_at: String,
+    duration_s: u64,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct StaffLockResultWire {
+    state: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct StaffLockResult {
+    state: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LockdownState {
+    Inactive,
+    Installed,
+    NeedsReboot,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MaintenanceState {
+    Idle,
+    Authorized,
+    Active,
+    Relocking,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct LockdownStatus {
+    lockdown_state: LockdownState,
+    maintenance_state: MaintenanceState,
+    maintenance_expires_at: Option<String>,
+    kiosk_user: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LockdownStatusWire {
+    lockdown_state: LockdownState,
+    maintenance_state: MaintenanceState,
+    #[serde(default)]
+    maintenance_expires_at: Option<String>,
+    #[serde(default)]
+    kiosk_user: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +575,142 @@ fn validate_agent_id(value: &str, field: &str) -> Result<String, CommandError> {
 }
 
 // ---------------------------------------------------------------------------
+// Staff maintenance helpers + IPC
+// ---------------------------------------------------------------------------
+
+fn invalid_staff_response_error() -> CommandError {
+    CommandError::new(
+        "invalid_agent_response",
+        "The station agent returned an unexpected staff access response.",
+    )
+}
+
+fn validate_staff_email(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_STAFF_EMAIL_CHARS {
+        return Err(CommandError::new(
+            "invalid_request",
+            "Enter the email address for your staff account.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Staff passwords are length-checked only: whitespace and characters are
+/// preserved exactly as typed and the value is never trimmed.
+fn validate_staff_password(raw: String) -> Result<String, CommandError> {
+    if raw.is_empty() || raw.len() > MAX_STAFF_PASSWORD_BYTES {
+        return Err(CommandError::new(
+            "invalid_request",
+            "Enter your staff password to continue.",
+        ));
+    }
+    Ok(raw)
+}
+
+fn validate_staff_reason(raw: Option<String>) -> Result<Option<String>, CommandError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_MAINTENANCE_REASON_CHARS {
+        return Err(CommandError::new(
+            "invalid_request",
+            "Keep the maintenance reason to 200 characters or fewer.",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn build_staff_unlock_params(
+    email: &str,
+    password: &str,
+    reason: Option<&str>,
+) -> Result<Value, CommandError> {
+    serde_json::to_value(StaffUnlockRequest {
+        email,
+        password,
+        reason,
+    })
+    .map_err(|_| {
+        CommandError::new(
+            "internal_error",
+            "The staff request couldn't be prepared. Please try again.",
+        )
+    })
+}
+
+/// Re-words every agent/IPC error for staff commands so raw agent text,
+/// filesystem paths or stack traces never reach the webview. The error code
+/// is preserved for frontend copy mapping.
+fn sanitize_staff_ipc_error(code: &str) -> CommandError {
+    let message = match code {
+        "invalid_credentials" => "Email or password is incorrect.",
+        "forbidden" => "This staff account can't unlock this station.",
+        "api_unreachable" => "Can't reach GGDesk right now. Check the connection and try again.",
+        "rate_limited" => "Too many attempts. Wait a minute and try again.",
+        "maintenance_active" => "Maintenance access is already active.",
+        "no_active_maintenance" => "No maintenance session is active.",
+        "lockdown_not_installed" => "Kiosk lockdown isn't configured on this station.",
+        "invalid_request" => "Check the staff details and try again.",
+        _ => STAFF_UNAVAILABLE_MESSAGE,
+    };
+    CommandError::new(code, message)
+}
+
+async fn staff_ipc_request(method: &str, params: Value) -> Result<Value, CommandError> {
+    ipc_request(method, params)
+        .await
+        .map_err(|error| sanitize_staff_ipc_error(&error.code))
+}
+
+fn normalize_staff_unlock_result(
+    wire: StaffUnlockResultWire,
+) -> Result<StaffUnlockResult, CommandError> {
+    let authorization_id = wire.authorization_id.trim().to_string();
+    let staff_name = wire.staff_name.trim().to_string();
+    let expires_at = wire.expires_at.trim().to_string();
+    let state = wire.state.trim().to_string();
+    if authorization_id.is_empty() || staff_name.is_empty() || expires_at.is_empty() || state.is_empty()
+    {
+        return Err(invalid_staff_response_error());
+    }
+    Ok(StaffUnlockResult {
+        authorization_id,
+        staff_name,
+        expires_at,
+        duration_s: wire.duration_s,
+        state,
+    })
+}
+
+fn normalize_staff_lock_result(wire: StaffLockResultWire) -> Result<StaffLockResult, CommandError> {
+    let state = wire.state.trim().to_string();
+    if state.is_empty() {
+        return Err(invalid_staff_response_error());
+    }
+    Ok(StaffLockResult { state })
+}
+
+fn trim_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn normalize_lockdown_status(wire: LockdownStatusWire) -> LockdownStatus {
+    LockdownStatus {
+        lockdown_state: wire.lockdown_state,
+        maintenance_state: wire.maintenance_state,
+        maintenance_expires_at: trim_optional(wire.maintenance_expires_at),
+        kiosk_user: trim_optional(wire.kiosk_user),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tauri commands (exact contract consumed by src/lib/backend.ts)
 // ---------------------------------------------------------------------------
 
@@ -667,6 +886,47 @@ async fn launch_game(
     .await
 }
 
+#[tauri::command]
+async fn staff_unlock(
+    email: String,
+    password: String,
+    reason: Option<String>,
+) -> Result<StaffUnlockResult, CommandError> {
+    let email = validate_staff_email(&email)?;
+    let password = validate_staff_password(password)?;
+    let reason = validate_staff_reason(reason)?;
+    let params = build_staff_unlock_params(&email, &password, reason.as_deref())?;
+
+    // Never log, store or echo the password. The local copy is dropped before
+    // awaiting the agent; only the one-shot IPC payload carries it.
+    drop(password);
+    drop(email);
+    drop(reason);
+
+    let result = staff_ipc_request("staff_unlock", params).await?;
+    let wire: StaffUnlockResultWire =
+        serde_json::from_value(result).map_err(|_| invalid_staff_response_error())?;
+    normalize_staff_unlock_result(wire)
+}
+
+#[tauri::command]
+async fn staff_lock() -> Result<StaffLockResult, CommandError> {
+    // The agent requires a literal empty object for strict `{}` params.
+    let result = staff_ipc_request("staff_lock", json!({})).await?;
+    let wire: StaffLockResultWire =
+        serde_json::from_value(result).map_err(|_| invalid_staff_response_error())?;
+    normalize_staff_lock_result(wire)
+}
+
+#[tauri::command]
+async fn get_lockdown_status() -> Result<LockdownStatus, CommandError> {
+    // The agent requires a literal empty object for strict `{}` params.
+    let result = staff_ipc_request("get_lockdown_status", json!({})).await?;
+    let wire: LockdownStatusWire =
+        serde_json::from_value(result).map_err(|_| invalid_staff_response_error())?;
+    Ok(normalize_lockdown_status(wire))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -675,14 +935,219 @@ pub fn run() {
             app.manage(state);
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // The kiosk window cannot be closed with the window close button
+            // or Alt+F4; staff end maintenance through the agent instead.
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             login_customer,
             logout_customer,
             refresh_customer,
             get_agent_status,
             list_games,
-            launch_game
+            launch_game,
+            staff_unlock,
+            staff_lock,
+            get_lockdown_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running GGDesk Kiosk");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_a_trimmed_staff_email_within_bounds() {
+        assert_eq!(
+            validate_staff_email("  staff@example.com ").unwrap(),
+            "staff@example.com"
+        );
+        assert!(validate_staff_email(&"a".repeat(MAX_STAFF_EMAIL_CHARS)).is_ok());
+        assert_eq!(
+            validate_staff_email("   ").unwrap_err().code,
+            "invalid_request"
+        );
+        assert_eq!(
+            validate_staff_email(&"a".repeat(MAX_STAFF_EMAIL_CHARS + 1))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn staff_password_is_not_trimmed_and_is_length_bounded() {
+        assert_eq!(
+            validate_staff_password("  pass word  ".to_string()).unwrap(),
+            "  pass word  "
+        );
+        assert_eq!(
+            validate_staff_password(String::new()).unwrap_err().code,
+            "invalid_request"
+        );
+        assert!(validate_staff_password("a".repeat(MAX_STAFF_PASSWORD_BYTES)).is_ok());
+        assert_eq!(
+            validate_staff_password("a".repeat(MAX_STAFF_PASSWORD_BYTES + 1))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn blank_reason_is_omitted_and_reason_is_length_bounded() {
+        assert_eq!(validate_staff_reason(None).unwrap(), None);
+        assert_eq!(
+            validate_staff_reason(Some("   ".to_string())).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_staff_reason(Some("  swap RAM  ".to_string())).unwrap(),
+            Some("swap RAM".to_string())
+        );
+        assert!(validate_staff_reason(Some("x".repeat(MAX_MAINTENANCE_REASON_CHARS))).is_ok());
+        assert_eq!(
+            validate_staff_reason(Some("x".repeat(MAX_MAINTENANCE_REASON_CHARS + 1)))
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn staff_unlock_params_omit_missing_or_empty_reason() {
+        let params = build_staff_unlock_params("staff@example.com", "secret", None).unwrap();
+        assert_eq!(
+            params,
+            json!({ "email": "staff@example.com", "password": "secret" })
+        );
+        assert!(params.get("reason").is_none());
+
+        let params =
+            build_staff_unlock_params("staff@example.com", "secret", Some("swap RAM")).unwrap();
+        assert_eq!(
+            params,
+            json!({ "email": "staff@example.com", "password": "secret", "reason": "swap RAM" })
+        );
+    }
+
+    #[test]
+    fn staff_ipc_errors_are_rewritten_and_keep_their_codes() {
+        let credentials = sanitize_staff_ipc_error("invalid_credentials");
+        assert_eq!(credentials.code, "invalid_credentials");
+        assert_eq!(credentials.message, "Email or password is incorrect.");
+
+        let forbidden = sanitize_staff_ipc_error("forbidden");
+        assert_eq!(forbidden.message, "This staff account can't unlock this station.");
+
+        for code in [
+            "agent_unreachable",
+            "agent_not_ready",
+            "unauthorized_client",
+            "unsupported_method",
+            "agent_error",
+            "some_future_code",
+        ] {
+            let error = sanitize_staff_ipc_error(code);
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, STAFF_UNAVAILABLE_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn staff_unlock_result_requires_core_fields() {
+        let valid: StaffUnlockResultWire = serde_json::from_value(json!({
+            "authorization_id": "auth-1",
+            "staff_name": "  Alex Morgan ",
+            "expires_at": "2026-12-21T12:15:00Z",
+            "duration_s": 900,
+            "state": "maintenance_pending"
+        }))
+        .unwrap();
+        let result = normalize_staff_unlock_result(valid).unwrap();
+        assert_eq!(result.staff_name, "Alex Morgan");
+        assert_eq!(result.duration_s, 900);
+        assert_eq!(result.state, "maintenance_pending");
+
+        let missing: StaffUnlockResultWire = serde_json::from_value(json!({
+            "authorization_id": "auth-1",
+            "staff_name": " ",
+            "expires_at": "2026-12-21T12:15:00Z",
+            "duration_s": 900,
+            "state": "maintenance_pending"
+        }))
+        .unwrap();
+        assert_eq!(
+            normalize_staff_unlock_result(missing).unwrap_err().code,
+            "invalid_agent_response"
+        );
+    }
+
+    #[test]
+    fn staff_lock_result_requires_a_state() {
+        let valid: StaffLockResultWire =
+            serde_json::from_value(json!({ "state": "relocking" })).unwrap();
+        assert_eq!(normalize_staff_lock_result(valid).unwrap().state, "relocking");
+
+        let blank: StaffLockResultWire = serde_json::from_value(json!({ "state": "" })).unwrap();
+        assert_eq!(
+            normalize_staff_lock_result(blank).unwrap_err().code,
+            "invalid_agent_response"
+        );
+    }
+
+    #[test]
+    fn lockdown_status_round_trips_snake_case_fields() {
+        let wire: LockdownStatusWire = serde_json::from_value(json!({
+            "lockdown_state": "needs_reboot",
+            "maintenance_state": "authorized",
+            "maintenance_expires_at": " 2026-12-21T12:15:00Z ",
+            "kiosk_user": " GGKiosk "
+        }))
+        .unwrap();
+        let status = normalize_lockdown_status(wire);
+        assert_eq!(status.lockdown_state, LockdownState::NeedsReboot);
+        assert_eq!(status.maintenance_state, MaintenanceState::Authorized);
+        assert_eq!(
+            status.maintenance_expires_at.as_deref(),
+            Some("2026-12-21T12:15:00Z")
+        );
+        assert_eq!(status.kiosk_user.as_deref(), Some("GGKiosk"));
+        assert_eq!(
+            serde_json::to_value(&status).unwrap(),
+            json!({
+                "lockdown_state": "needs_reboot",
+                "maintenance_state": "authorized",
+                "maintenance_expires_at": "2026-12-21T12:15:00Z",
+                "kiosk_user": "GGKiosk"
+            })
+        );
+    }
+
+    #[test]
+    fn lockdown_status_rejects_unknown_states_and_blank_optionals() {
+        assert!(serde_json::from_value::<LockdownStatusWire>(json!({
+            "lockdown_state": "exploded",
+            "maintenance_state": "idle"
+        }))
+        .is_err());
+
+        let wire: LockdownStatusWire = serde_json::from_value(json!({
+            "lockdown_state": "installed",
+            "maintenance_state": "idle",
+            "maintenance_expires_at": null,
+            "kiosk_user": "  "
+        }))
+        .unwrap();
+        let status = normalize_lockdown_status(wire);
+        assert_eq!(status.maintenance_expires_at, None);
+        assert_eq!(status.kiosk_user, None);
+    }
 }
