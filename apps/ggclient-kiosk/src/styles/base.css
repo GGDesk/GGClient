@@ -2,9 +2,10 @@
 
 /* ==========================================================================
    GGDesk Kiosk — design system
-   Dark-first station launcher. Original styles built on the GGDesk visual
-   language: deep ink surfaces, electric blue, lime calls to action and the
-   self-hosted Inter Tight variable typeface (SIL OFL 1.1, see OFL.txt).
+   Dark-first station launcher using the GGDesk Panel dark palette: neutral
+   ink surfaces, GGDesk red primary actions, green success, amber warning and
+   blue info accents, with the self-hosted Inter Tight variable typeface
+   (SIL OFL 1.1, see OFL.txt).
    ========================================================================== */
 
 @font-face {
@@ -21,27 +22,30 @@
 
   --font: "Inter Tight", "Inter", "Segoe UI Variable Display", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
 
-  --bg: #07090d;
-  --surface: #11141b;
-  --surface-2: #171b24;
-  --line: rgba(235, 240, 255, 0.09);
-  --line-strong: rgba(235, 240, 255, 0.18);
-  --ink: #f5f7fb;
-  --ink-soft: rgba(235, 240, 255, 0.68);
-  --ink-mute: rgba(235, 240, 255, 0.46);
+  /* GGDesk Panel dark theme tokens (see Panel app/globals.css .dark). */
+  --bg: #0d0e0f;
+  --surface: #121315;
+  --surface-2: #161719;
+  --line: rgba(255, 255, 255, 0.07);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --ink: #e9e9eb;
+  --ink-soft: #a9acb0;
+  --ink-mute: #8e9194;
 
-  --blue: #2c5bff;
-  --blue-bright: #4d75ff;
-  --blue-deep: #1638d8;
-  --blue-light: #a9bcff;
-  --lime: #d9f44b;
-  --lime-bright: #e6fb6a;
-  --lime-deep: #c8e737;
-  --lime-ink: #0b1005;
-  --green: #7ce8a8;
-  --amber: #ffb224;
-  --red: #ff6b6b;
-  --focus: #9bb0ff;
+  /* GGDesk red: primary actions, selection and alerts. */
+  --primary: #ea363a;
+  --primary-bright: #fc4f4d;
+  --primary-deep: #d21425;
+  --primary-soft: #ffb3af;
+  --primary-ink: #ffffff;
+  --green: #56c082;
+  --green-bright: #8fe0b0;
+  --amber: #e9ae57;
+  --amber-bright: #f6c77c;
+  --red: #fd736d;
+  --blue: #55b3e5;
+  --blue-bright: #96d4f2;
+  --focus: #a0a5ac;
 
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring: cubic-bezier(0.3, 0.85, 0.35, 1.05);
@@ -58,7 +62,7 @@ html {
   min-height: 100%;
   background: var(--bg);
   -webkit-text-size-adjust: 100%;
-  scrollbar-color: rgba(235, 240, 255, 0.2) var(--bg);
+  scrollbar-color: rgba(255, 255, 255, 0.2) var(--bg);
   scrollbar-width: thin;
 }
 
@@ -72,13 +76,13 @@ html {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(235, 240, 255, 0.16);
+  background: rgba(255, 255, 255, 0.16);
   border-radius: 999px;
   border: 2px solid var(--bg);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(235, 240, 255, 0.28);
+  background: rgba(255, 255, 255, 0.28);
 }
 
 body {
@@ -148,8 +152,8 @@ input:focus-visible {
 }
 
 ::selection {
-  background: rgba(217, 244, 75, 0.86);
-  color: var(--lime-ink);
+  background: rgba(234, 54, 58, 0.86);
+  color: var(--primary-ink);
 }
 
 .sr-only {
@@ -203,7 +207,7 @@ input:focus-visible {
   width: 33px;
   height: 33px;
   flex: none;
-  filter: drop-shadow(0 7px 14px rgba(44, 91, 255, 0.35));
+  filter: drop-shadow(0 7px 14px rgba(234, 54, 58, 0.35));
 }
 
 .brand__name {
@@ -216,7 +220,7 @@ input:focus-visible {
 }
 
 .brand__desk {
-  color: rgba(245, 247, 251, 0.86);
+  color: rgba(255, 255, 255, 0.86);
   font-weight: 660;
 }
 
@@ -224,9 +228,9 @@ input:focus-visible {
   margin-left: 1px;
   padding: 4px 8px 4px;
   border-radius: 8px;
-  border: 1px solid rgba(217, 244, 75, 0.26);
-  background: rgba(217, 244, 75, 0.1);
-  color: var(--lime);
+  border: 1px solid rgba(234, 54, 58, 0.3);
+  background: rgba(234, 54, 58, 0.12);
+  color: var(--primary-soft);
   font-size: 11px;
   font-weight: 650;
   letter-spacing: 0.03em;
@@ -260,39 +264,39 @@ input:focus-visible {
 }
 
 .status-pill--ok {
-  color: #8ff0b7;
-  background: rgba(124, 232, 168, 0.1);
-  border-color: rgba(124, 232, 168, 0.28);
+  color: #8fe0b0;
+  background: rgba(86, 192, 130, 0.1);
+  border-color: rgba(86, 192, 130, 0.28);
 }
 
 .status-pill--ok .status-pill__dot {
-  box-shadow: 0 0 0 3px rgba(124, 232, 168, 0.16);
+  box-shadow: 0 0 0 3px rgba(86, 192, 130, 0.16);
 }
 
 .status-pill--warn {
-  color: #ffc65c;
-  background: rgba(255, 178, 36, 0.1);
-  border-color: rgba(255, 178, 36, 0.3);
+  color: #f6c77c;
+  background: rgba(233, 174, 87, 0.1);
+  border-color: rgba(233, 174, 87, 0.3);
 }
 
 .status-pill--warn .status-pill__dot {
-  box-shadow: 0 0 0 3px rgba(255, 178, 36, 0.16);
+  box-shadow: 0 0 0 3px rgba(233, 174, 87, 0.16);
 }
 
 .status-pill--danger {
-  color: #ff9494;
-  background: rgba(255, 107, 107, 0.1);
-  border-color: rgba(255, 107, 107, 0.28);
+  color: #fd8a85;
+  background: rgba(253, 115, 109, 0.1);
+  border-color: rgba(253, 115, 109, 0.28);
 }
 
 .status-pill--danger .status-pill__dot {
-  box-shadow: 0 0 0 3px rgba(255, 107, 107, 0.16);
+  box-shadow: 0 0 0 3px rgba(253, 115, 109, 0.16);
 }
 
 .status-pill--info {
-  color: #a9bcff;
-  background: rgba(77, 117, 255, 0.13);
-  border-color: rgba(77, 117, 255, 0.34);
+  color: #96d4f2;
+  background: rgba(85, 179, 229, 0.13);
+  border-color: rgba(85, 179, 229, 0.34);
 }
 
 .status-pill--muted {
@@ -341,27 +345,27 @@ input:focus-visible {
 }
 
 .health-pill--ok {
-  color: #8ff0b7;
-  background: rgba(124, 232, 168, 0.09);
-  border-color: rgba(124, 232, 168, 0.22);
+  color: #8fe0b0;
+  background: rgba(86, 192, 130, 0.09);
+  border-color: rgba(86, 192, 130, 0.22);
 }
 
 .health-pill--warn {
-  color: #ffc65c;
-  background: rgba(255, 178, 36, 0.09);
-  border-color: rgba(255, 178, 36, 0.24);
+  color: #f6c77c;
+  background: rgba(233, 174, 87, 0.09);
+  border-color: rgba(233, 174, 87, 0.24);
 }
 
 .health-pill--danger {
-  color: #ff9494;
-  background: rgba(255, 107, 107, 0.1);
-  border-color: rgba(255, 107, 107, 0.26);
+  color: #fd8a85;
+  background: rgba(253, 115, 109, 0.1);
+  border-color: rgba(253, 115, 109, 0.26);
 }
 
 .health-pill--neutral {
-  color: #b7c3e6;
-  background: rgba(140, 165, 255, 0.08);
-  border-color: rgba(140, 165, 255, 0.2);
+  color: #a9acb0;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.2);
 }
 
 .health-pill--muted {
@@ -423,8 +427,8 @@ input:focus-visible {
   display: grid;
   place-items: center;
   background:
-    radial-gradient(80% 80% at 50% 32%, rgba(44, 91, 255, 0.18), transparent 62%),
-    #07090d;
+    radial-gradient(80% 80% at 50% 32%, rgba(234, 54, 58, 0.18), transparent 62%),
+    #0d0e0f;
 }
 
 .boot-screen__inner {
@@ -437,7 +441,7 @@ input:focus-visible {
 .boot-screen__mark {
   width: 64px;
   height: 64px;
-  filter: drop-shadow(0 20px 32px rgba(44, 91, 255, 0.42));
+  filter: drop-shadow(0 20px 32px rgba(234, 54, 58, 0.42));
 }
 
 .boot-screen__text {
@@ -453,7 +457,7 @@ input:focus-visible {
 .boot-screen__spinner {
   width: 15px;
   height: 15px;
-  color: var(--lime);
+  color: var(--primary);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -17,9 +17,9 @@ export function BrandMark({ className }: IconProps) {
     >
       <defs>
         <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#5a80ff" />
-          <stop offset="0.55" stopColor="#2c5bff" />
-          <stop offset="1" stopColor="#1737cf" />
+          <stop offset="0" stopColor="#fc4f4d" />
+          <stop offset="0.55" stopColor="#ea363a" />
+          <stop offset="1" stopColor="#c11a24" />
         </linearGradient>
       </defs>
       <rect width="64" height="64" rx="17" fill={`url(#${gradientId})`} />
@@ -34,7 +34,7 @@ export function BrandMark({ className }: IconProps) {
         strokeWidth="1.5"
       />
       <circle cx="32" cy="32" r="16.5" fill="none" stroke="rgba(255,255,255,0.92)" strokeWidth="3.5" />
-      <path d="M27.5 22.5 42 32 27.5 41.5Z" fill="#d9f44b" />
+      <path d="M27.5 22.5 42 32 27.5 41.5Z" fill="#ffffff" />
     </svg>
   );
 }

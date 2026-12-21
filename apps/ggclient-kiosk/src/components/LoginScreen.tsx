@@ -78,8 +78,8 @@ export function LoginScreen({ backend, preview, notice, onSignedIn, onDismissNot
   return (
     <div className="login-screen">
       <div className="login-backdrop" aria-hidden="true">
-        <span className="login-glow login-glow--blue" />
-        <span className="login-glow login-glow--lime" />
+        <span className="login-glow login-glow--primary" />
+        <span className="login-glow login-glow--info" />
         <span className="login-grid" />
         <span className="login-sweep" />
       </div>
@@ -121,7 +121,7 @@ export function LoginScreen({ backend, preview, notice, onSignedIn, onDismissNot
 
               <ul className="login-points">
                 <li className="login-point">
-                  <span className="login-point__icon login-point__icon--lime" aria-hidden="true">
+                  <span className="login-point__icon login-point__icon--primary" aria-hidden="true">
                     <CheckIcon />
                   </span>
                   <span>
@@ -129,7 +129,7 @@ export function LoginScreen({ backend, preview, notice, onSignedIn, onDismissNot
                   </span>
                 </li>
                 <li className="login-point">
-                  <span className="login-point__icon login-point__icon--blue" aria-hidden="true">
+                  <span className="login-point__icon login-point__icon--info" aria-hidden="true">
                     <BoltIcon />
                   </span>
                   <span>

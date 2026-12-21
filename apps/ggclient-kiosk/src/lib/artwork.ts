@@ -124,12 +124,12 @@ const KNOWN_THEMES: KnownTheme[] = [
 ];
 
 const FALLBACK_THEMES: Omit<KnownTheme, "pattern" | "monogram">[] = [
-  { from: "#5b8cff", via: "#2545dc", to: "#0d1645", glow: "rgba(140, 172, 255, 0.9)" },
-  { from: "#f47bd4", via: "#a430a1", to: "#2f0b3c", glow: "rgba(255, 163, 233, 0.85)" },
-  { from: "#ffc04d", via: "#e06a1c", to: "#3a1c05", glow: "rgba(255, 219, 150, 0.85)" },
-  { from: "#38d6e0", via: "#187b9e", to: "#062634", glow: "rgba(137, 240, 247, 0.85)" },
-  { from: "#9fe255", via: "#46882a", to: "#13250a", glow: "rgba(201, 255, 150, 0.85)" },
-  { from: "#ff8d6b", via: "#c8393f", to: "#33101a", glow: "rgba(255, 176, 160, 0.85)" },
+  { from: "#fc4f4d", via: "#ea363a", to: "#3a0c0e", glow: "rgba(252, 79, 77, 0.85)" },
+  { from: "#a798f6", via: "#6c5bd4", to: "#1e1838", glow: "rgba(167, 152, 246, 0.8)" },
+  { from: "#f6c77c", via: "#e9ae57", to: "#33230d", glow: "rgba(246, 199, 124, 0.8)" },
+  { from: "#96d4f2", via: "#55b3e5", to: "#0d2633", glow: "rgba(150, 212, 242, 0.8)" },
+  { from: "#8fe0b0", via: "#56c082", to: "#0f2a1b", glow: "rgba(143, 224, 176, 0.8)" },
+  { from: "#a9acb0", via: "#5c6064", to: "#161719", glow: "rgba(233, 233, 235, 0.5)" },
 ];
 
 const STOP_WORDS = new Set(["the", "of", "and", "a", "an", "edition", "game"]);

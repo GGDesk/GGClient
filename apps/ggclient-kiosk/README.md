@@ -4,11 +4,11 @@ Customer-facing kiosk app for GGDesk station PCs: customer sign-in, wallet time,
 
 ## Stack
 
-- **Frontend:** React 19, strict TypeScript, Vite 6, Tailwind CSS 4 (`@import "tailwindcss"` for preflight only; the visual system is original CSS in `src/styles/`).
+- **Frontend:** React 19, strict TypeScript, Vite 6, Tailwind CSS 4 (`@import "tailwindcss"` for preflight only; the visual system is original CSS in `src/styles/`, using the GGDesk Panel dark palette: neutral ink surfaces, GGDesk red primary actions, green success, amber warning and blue info).
 - **Shell:** Tauri 2 (Rust) in `src-tauri/`, with its own `[workspace]` table.
 - **Local agent IPC:** path dependency on `../../../crates/ggclient-ipc` (`WindowsPipeClient` on Windows, `UnixIpcClient` on Unix).
 - **Font:** self-hosted Inter Tight variable font copied from `Landing/assets/fonts/` (`src/assets/fonts/inter-tight-latin-var.woff2` + `OFL.txt`, SIL OFL 1.1).
-- **Preview transport:** dependency-free in-memory mock when running in a plain browser. No Electron, .NET, remote scripts, remote fonts or remote preview images.
+- **Preview transport:** dependency-free in-memory mock when running in a plain browser. No Electron, .NET, remote scripts or remote fonts. Preview game cards use real Steam CDN game banners (`https:` images); if one fails to load the card falls back to a local CSS gradient/monogram cover.
 
 ## Commands
 
@@ -60,7 +60,7 @@ The webview never gets a generic IPC passthrough. Only these six commands are re
 }
 ```
 
-The API's customer wallet serializer currently omits `currency`, so the shell defaults it to `"time"` and derives `total_seconds` from `available_seconds + reserved_seconds` if it is absent. Wallet values come from the server only; the UI never runs a local countdown. `reserved_seconds > 0` shows **Reserved time** (amber); otherwise **Wallet time** shows `available_seconds` (lime), formatted as `h m` (for example `10020` → `2h 47m`).
+The API's customer wallet serializer currently omits `currency`, so the shell defaults it to `"time"` and derives `total_seconds` from `available_seconds + reserved_seconds` if it is absent. Wallet values come from the server only; the UI never runs a local countdown. `reserved_seconds > 0` shows **Reserved time** (amber); otherwise **Wallet time** shows `available_seconds` (green), formatted as `h m` (for example `10020` → `2h 47m`).
 
 ### Environment
 
@@ -71,7 +71,7 @@ The API's customer wallet serializer currently omits `currency`, so the shell de
 | `GGDESK_STATE_DIR` | `./state` | Unix only: agent socket is `<GGDESK_STATE_DIR>/agent.sock`. Windows always uses the named pipe `\\.\pipe\ggclient-agent`. |
 | `VITE_GGDESK_API_BASE_URL` | same as the default API base | Frontend build-time only: origin used to resolve root-relative `artwork_url` values and allow same-origin `http` artwork. It does not change what the Rust shell calls. |
 
-If `GGDESK_API_BASE_URL` / `VITE_GGDESK_API_BASE_URL` is pointed at a different origin, update `app.security.csp` and `app.security.devCsp` in `src-tauri/tauri.conf.json` to match (no wildcard origins are used).
+If `GGDESK_API_BASE_URL` / `VITE_GGDESK_API_BASE_URL` is pointed at a different origin, update `connect-src` in `app.security.csp` and `app.security.devCsp` in `src-tauri/tauri.conf.json` to match (no wildcard origins are used there).
 
 ### CSP and capabilities
 
@@ -79,7 +79,7 @@ If `GGDESK_API_BASE_URL` / `VITE_GGDESK_API_BASE_URL` is pointed at a different 
 
 - `default-src 'self'`
 - `connect-src 'self' ipc: http://ipc.localhost https://ggapi.sparklee.space` (dev CSP additionally allows the Vite dev origin + WebSocket on `127.0.0.1:1420`)
-- `img-src 'self' data: blob: https://ggapi.sparklee.space`
+- `img-src 'self' data: blob: https:` (allows admin-supplied and preview HTTPS game banners; images are loaded with `referrerPolicy="no-referrer"` and a failed load falls back to the local cover)
 - `font-src 'self'`; `style-src 'self' 'unsafe-inline'` (inline style props carry per-card cover theme variables)
 - `script-src 'self'`, `object-src 'none'`, `base-uri 'self'`, `frame-ancestors 'none'`
 
@@ -90,7 +90,7 @@ If `GGDESK_API_BASE_URL` / `VITE_GGDESK_API_BASE_URL` is pointed at a different 
 - **No device token.** The kiosk only handles the customer's bearer session token returned by the customer login endpoint. Device credentials belong to the Agent and are never read or forwarded by the kiosk.
 - **Token stays in memory.** It lives in `AppState { access_token: Mutex<Option<String>> }` inside the Rust process. It is never written to disk, never logged, never serialized to the webview and never placed in `localStorage`/`sessionStorage`/cookies. Logout and a `401` on refresh clear it. The frontend receives only `customer`.
 - **Password is transient.** The password is validated and forwarded once in the login request body. It is never logged, stored, cached, echoed back in errors, or persisted anywhere. The webview holds the input value only while the form is on screen and clears it after a failed attempt.
-- **No paths cross the boundary.** The kiosk sends only validated `game_id` / `installation_id` values to the agent and receives only the safe `ListGamesResult` subset (executable paths, launch arguments and working directories are never exposed). Frontend `artwork_url` handling accepts `https:` URLs and root-relative paths on the API origin; blank, protocol-relative or unsupported schemes fall back to deterministic local CSS gradient/monogram covers.
+- **No paths cross the boundary.** The kiosk sends only validated `game_id` / `installation_id` values to the agent and receives only the safe `ListGamesResult` subset (executable paths, launch arguments and working directories are never exposed). Frontend `artwork_url` handling accepts `https:` URLs and root-relative paths on the API origin; blank, protocol-relative or unsupported schemes, and remote images that fail to load, fall back to deterministic local CSS gradient/monogram covers in the Panel palette.
 - **No arbitrary execution.** There are no shell/command plugins and no generic agent passthrough command. Only the six commands above exist.
 - Agent transport failures (connect/IO/frame/config/timeout) map to `{ code: "agent_unreachable", message }`; agent JSON errors pass through as `{ code, message }`.
 
@@ -100,7 +100,7 @@ When `window.__TAURI_INTERNALS__` is absent (plain browser), `src/lib/backend.ts
 
 - The browser starts at **Login**. Any non-empty username/email and non-empty password sign in.
 - A subtle hint and an **Open sample station** link appear on Login only outside Tauri. Inside Tauri `?preview=home` is ignored and the app always starts at Login.
-- `/?preview=home` boots to the seeded session: customer **Alex Morgan**, wallet `2h 47m`, station **GGDesk · Station 04** (`available`), and six installed games: Counter-Strike 2, VALORANT, Fortnite, EA SPORTS FC 25, Minecraft and Apex Legends. All artwork in preview is the local CSS gradient/monogram cover.
+- `/?preview=home` boots to the seeded session: customer **Alex Morgan**, wallet `2h 47m`, station **GGDesk · Station 04** (`available`), and six installed games: Counter-Strike 2, EA SPORTS FC 25, Apex Legends, Grand Theft Auto V, Rust and Rainbow Six Siege. Each preview game carries a real Steam CDN banner (`https://cdn.cloudflare.steamstatic.com/steam/apps/<id>/library_hero.jpg`); if the network or image host is unreachable the card falls back to the local CSS gradient/monogram cover. Production `artwork_url` values come from the API, not from this seed list.
 - In preview, **Play** resolves after a short “Launching…” state with a toast: “Preview: launch is handled by the Agent on Windows.”
 - Loading skeletons, the station-status checking pill, launch spinner, error/toast states, logout and session expiry are implemented in both transports. No preview footnote or debug chrome is rendered on the main screen.
 

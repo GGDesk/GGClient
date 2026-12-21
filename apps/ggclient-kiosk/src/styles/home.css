@@ -8,8 +8,8 @@
   display: flex;
   flex-direction: column;
   background:
-    radial-gradient(980px 480px at 88% -12%, rgba(44, 91, 255, 0.14), transparent 62%),
-    radial-gradient(760px 420px at -6% 112%, rgba(217, 244, 75, 0.045), transparent 62%),
+    radial-gradient(980px 480px at 88% -12%, rgba(234, 54, 58, 0.13), transparent 62%),
+    radial-gradient(760px 420px at -6% 112%, rgba(85, 179, 229, 0.05), transparent 62%),
     var(--bg);
 }
 
@@ -24,7 +24,7 @@
   min-height: 62px;
   padding: 9px 28px;
   border-bottom: 1px solid var(--line);
-  background: rgba(7, 9, 13, 0.8);
+  background: rgba(13, 14, 15, 0.82);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   flex: none;
@@ -102,19 +102,19 @@
 }
 
 .wallet--wallet {
-  background: linear-gradient(135deg, rgba(217, 244, 75, 0.17), rgba(217, 244, 75, 0.045) 72%);
-  border-color: rgba(217, 244, 75, 0.34);
+  background: linear-gradient(135deg, rgba(86, 192, 130, 0.16), rgba(86, 192, 130, 0.04) 72%);
+  border-color: rgba(86, 192, 130, 0.34);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 12px 28px -18px rgba(217, 244, 75, 0.55);
+    0 12px 28px -18px rgba(86, 192, 130, 0.4);
 }
 
 .wallet--reserved {
-  background: linear-gradient(135deg, rgba(255, 178, 36, 0.17), rgba(255, 178, 36, 0.045) 72%);
-  border-color: rgba(255, 178, 36, 0.36);
+  background: linear-gradient(135deg, rgba(233, 174, 87, 0.17), rgba(233, 174, 87, 0.045) 72%);
+  border-color: rgba(233, 174, 87, 0.36);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 12px 28px -18px rgba(255, 178, 36, 0.5);
+    0 12px 28px -18px rgba(233, 174, 87, 0.5);
 }
 
 .wallet__icon {
@@ -124,19 +124,19 @@
   display: grid;
   place-items: center;
   flex: none;
-  color: var(--lime-ink);
-  background: linear-gradient(160deg, var(--lime-bright), var(--lime-deep));
+  color: #082114;
+  background: linear-gradient(160deg, var(--green-bright), var(--green));
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.45),
-    0 6px 14px -6px rgba(217, 244, 75, 0.6);
+    inset 0 1px 0 rgba(255, 255, 255, 0.4),
+    0 6px 14px -6px rgba(86, 192, 130, 0.45);
 }
 
 .wallet--reserved .wallet__icon {
-  color: #1b1102;
-  background: linear-gradient(160deg, #ffd166, #ffb224);
+  color: #1c1305;
+  background: linear-gradient(160deg, #f6c77c, #e9ae57);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.4),
-    0 6px 14px -6px rgba(255, 178, 36, 0.55);
+    0 6px 14px -6px rgba(233, 174, 87, 0.55);
 }
 
 .wallet__icon svg {
@@ -155,12 +155,12 @@
   font-size: 10.5px;
   font-weight: 650;
   letter-spacing: 0.015em;
-  color: rgba(217, 244, 75, 0.88);
+  color: rgba(143, 224, 176, 0.92);
   white-space: nowrap;
 }
 
 .wallet--reserved .wallet__label {
-  color: rgba(255, 198, 92, 0.92);
+  color: rgba(246, 199, 124, 0.94);
 }
 
 .wallet__value {
@@ -192,10 +192,10 @@
   font-weight: 750;
   letter-spacing: 0.02em;
   color: #ffffff;
-  background: linear-gradient(140deg, #6488ff 0%, #2c5bff 46%, #7a4dff 100%);
+  background: linear-gradient(140deg, #fc5553 0%, #ea363a 46%, #c11a24 100%);
   border: 1px solid rgba(255, 255, 255, 0.24);
   box-shadow:
-    0 8px 18px -10px rgba(44, 91, 255, 0.85),
+    0 8px 18px -10px rgba(234, 54, 58, 0.85),
     inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
@@ -234,9 +234,9 @@
 }
 
 .logout-button:hover:not(:disabled) {
-  background: rgba(255, 107, 107, 0.1);
-  border-color: rgba(255, 107, 107, 0.34);
-  color: #ffd2d2;
+  background: rgba(253, 115, 109, 0.1);
+  border-color: rgba(253, 115, 109, 0.34);
+  color: #ffd1cf;
 }
 
 .logout-button:active:not(:disabled) {
@@ -283,10 +283,10 @@
   min-height: clamp(98px, 13.6vh, 124px);
   padding: clamp(10px, 1.5vh, 18px) 26px;
   border-radius: 24px;
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: 1px solid var(--line);
   background:
-    radial-gradient(90% 170% at 8% 0%, rgba(77, 117, 255, 0.24), transparent 56%),
-    linear-gradient(112deg, #141a27 0%, #111726 44%, #141e42 100%);
+    radial-gradient(90% 170% at 8% 0%, rgba(234, 54, 58, 0.2), transparent 56%),
+    linear-gradient(112deg, var(--surface-2) 0%, var(--surface) 44%, #1c1213 100%);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.07),
     0 24px 50px -34px rgba(0, 0, 0, 0.9);
@@ -315,7 +315,7 @@
   height: 380px;
   z-index: -1;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(44, 91, 255, 0.42), transparent 66%);
+  background: radial-gradient(circle, rgba(234, 54, 58, 0.42), transparent 66%);
   pointer-events: none;
 }
 
@@ -335,17 +335,17 @@
   font-weight: 700;
   letter-spacing: 0.15em;
   text-transform: uppercase;
-  color: rgba(217, 244, 75, 0.9);
+  color: var(--primary-soft);
 }
 
 .hero-band__dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--lime);
+  background: var(--primary);
   box-shadow:
-    0 0 0 3px rgba(217, 244, 75, 0.16),
-    0 0 12px rgba(217, 244, 75, 0.7);
+    0 0 0 3px rgba(234, 54, 58, 0.16),
+    0 0 12px rgba(234, 54, 58, 0.7);
 }
 
 .hero-band__title {
@@ -357,7 +357,7 @@
 }
 
 .hero-band__period {
-  color: var(--lime);
+  color: var(--primary-bright);
 }
 
 .hero-band__lead {
@@ -419,7 +419,7 @@
   height: 96px;
   right: 80px;
   transform: translateY(-50%);
-  border: 1px dashed rgba(217, 244, 75, 0.3);
+  border: 1px dashed rgba(234, 54, 58, 0.3);
 }
 
 .hero-band__stripe {
@@ -430,7 +430,7 @@
   height: 168%;
   transform: rotate(24deg);
   border-radius: 6px;
-  background: linear-gradient(180deg, rgba(44, 91, 255, 0.5), rgba(44, 91, 255, 0.06));
+  background: linear-gradient(180deg, rgba(234, 54, 58, 0.5), rgba(234, 54, 58, 0.06));
   border-left: 1px solid rgba(255, 255, 255, 0.14);
   border-right: 1px solid rgba(255, 255, 255, 0.06);
 }
@@ -445,7 +445,7 @@
   border-radius: 22px;
   display: grid;
   place-items: center;
-  background: linear-gradient(160deg, #1c2745, #0f1528);
+  background: linear-gradient(160deg, #1d1819, #121315);
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow:
     0 20px 36px -18px rgba(0, 0, 0, 0.9),
@@ -455,7 +455,7 @@
 .hero-band__tile-mark {
   width: 48px;
   height: 48px;
-  filter: drop-shadow(0 8px 14px rgba(44, 91, 255, 0.45));
+  filter: drop-shadow(0 8px 14px rgba(234, 54, 58, 0.45));
 }
 
 .hero-band__chip {
@@ -467,14 +467,14 @@
   gap: 6px;
   padding: 5px 9px;
   border-radius: 999px;
-  background: rgba(8, 11, 18, 0.62);
+  background: rgba(13, 14, 15, 0.62);
   border: 1px solid rgba(255, 255, 255, 0.12);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.01em;
-  color: rgba(245, 247, 251, 0.8);
+  color: rgba(255, 255, 255, 0.8);
   white-space: nowrap;
 }
 
@@ -482,8 +482,8 @@
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--lime);
-  box-shadow: 0 0 8px rgba(217, 244, 75, 0.9);
+  background: var(--primary);
+  box-shadow: 0 0 8px rgba(234, 54, 58, 0.9);
 }
 
 /* Agent offline banner ----------------------------------------------------------- */
@@ -493,8 +493,8 @@
   gap: 12px;
   padding: 10px 12px 10px 14px;
   border-radius: 16px;
-  border: 1px solid rgba(255, 178, 36, 0.28);
-  background: linear-gradient(100deg, rgba(255, 178, 36, 0.13), rgba(255, 178, 36, 0.045));
+  border: 1px solid rgba(233, 174, 87, 0.28);
+  background: linear-gradient(100deg, rgba(233, 174, 87, 0.13), rgba(233, 174, 87, 0.045));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
   animation: banner-in 0.3s var(--ease-out) both;
 }
@@ -517,9 +517,9 @@
   display: grid;
   place-items: center;
   flex: none;
-  color: #ffc65c;
-  background: rgba(255, 178, 36, 0.12);
-  border: 1px solid rgba(255, 178, 36, 0.24);
+  color: #f6c77c;
+  background: rgba(233, 174, 87, 0.12);
+  border: 1px solid rgba(233, 174, 87, 0.24);
 }
 
 .agent-banner__icon svg {
@@ -539,14 +539,14 @@
   font-size: 13.5px;
   font-weight: 700;
   letter-spacing: -0.01em;
-  color: #ffe1ae;
+  color: #f9d7a3;
   line-height: 1.35;
 }
 
 .agent-banner__text {
   font-size: 12.5px;
   line-height: 1.4;
-  color: rgba(255, 236, 205, 0.72);
+  color: rgba(249, 233, 208, 0.72);
 }
 
 /* Responsive home chrome ---------------------------------------------------------- */
