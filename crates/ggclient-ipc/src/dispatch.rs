@@ -2,13 +2,13 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::{
-    EmptyParams, EndMaintenanceResult, GetLockdownStatusResult, GetStatusResult, IpcError,
-    LaunchGameParams, LaunchGameResult, ListGamesResult, LockdownApplyParams, LockdownApplyResult,
-    LockdownRemoveResult, LockdownStatusResult, PingResult, Request, Response, SetupCompleteParams,
-    SetupCompleteResult, SetupConnectParams, SetupConnectResult, SetupGamesResult,
-    SetupSetGamePathParams, SetupSetGamePathResult, SetupStateResult, StaffLockResult,
-    StaffUnlockParams, StaffUnlockResult, SuperadminUnlockParams, AGENT_VERSION, CLIENT_KIND_ADMIN,
-    CLIENT_KIND_KIOSK,
+    CheckForUpdatesResult, EmptyParams, EndMaintenanceResult, GetLockdownStatusResult,
+    GetStatusResult, IpcError, LaunchGameParams, LaunchGameResult, ListGamesResult,
+    LockdownApplyParams, LockdownApplyResult, LockdownRemoveResult, LockdownStatusResult,
+    PingResult, Request, Response, SetupCompleteParams, SetupCompleteResult, SetupConnectParams,
+    SetupConnectResult, SetupGamesResult, SetupSetGamePathParams, SetupSetGamePathResult,
+    SetupStateResult, StaffLockResult, StaffUnlockParams, StaffUnlockResult,
+    SuperadminUnlockParams, AGENT_VERSION, CLIENT_KIND_ADMIN, CLIENT_KIND_KIOSK,
 };
 
 /// Local audit sink for IPC handshakes/requests. Never receives secrets.
@@ -98,6 +98,12 @@ pub trait IpcHandler: Send + Sync {
         Err(IpcError::unsupported_method("staff_lock"))
     }
 
+    /// Requests that the isolated update loop run a check promptly (used by
+    /// kiosk startup). Never blocks on the network or update apply.
+    async fn check_for_updates(&self) -> Result<CheckForUpdatesResult, IpcError> {
+        Err(IpcError::unsupported_method("check_for_updates"))
+    }
+
     async fn get_lockdown_status(&self) -> Result<GetLockdownStatusResult, IpcError> {
         Err(IpcError::unsupported_method("get_lockdown_status"))
     }
@@ -180,6 +186,7 @@ pub enum MethodKind {
     SetupGames,
     SetupSetGamePath,
     SetupComplete,
+    CheckForUpdates,
 }
 
 impl MethodKind {
@@ -192,6 +199,7 @@ impl MethodKind {
             "staff_unlock" => Ok(MethodKind::StaffUnlock),
             "superadmin_unlock" => Ok(MethodKind::SuperadminUnlock),
             "staff_lock" => Ok(MethodKind::StaffLock),
+            "check_for_updates" => Ok(MethodKind::CheckForUpdates),
             "get_lockdown_status" => Ok(MethodKind::GetLockdownStatus),
             "lockdown_status" => Ok(MethodKind::LockdownStatus),
             "lockdown_apply" => Ok(MethodKind::LockdownApply),
@@ -217,6 +225,7 @@ impl MethodKind {
             | MethodKind::StaffUnlock
             | MethodKind::SuperadminUnlock
             | MethodKind::StaffLock
+            | MethodKind::CheckForUpdates
             | MethodKind::GetLockdownStatus
             | MethodKind::SetupState
             | MethodKind::SetupConnectWorkspace
@@ -405,6 +414,7 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
         MethodKind::StaffUnlock
         | MethodKind::SuperadminUnlock
         | MethodKind::StaffLock
+        | MethodKind::CheckForUpdates
         | MethodKind::GetLockdownStatus
         | MethodKind::LockdownStatus
         | MethodKind::LockdownApply
@@ -476,6 +486,15 @@ pub async fn dispatch_request_async(handler: &dyn IpcHandler, req: Request) -> R
                 return Response::error(id, err);
             }
             match handler.staff_lock().await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::CheckForUpdates => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.check_for_updates().await {
                 Ok(result) => encode_result(id, &req.method, &result),
                 Err(err) => Response::error(id, err),
             }

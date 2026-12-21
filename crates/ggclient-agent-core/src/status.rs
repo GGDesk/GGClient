@@ -6,17 +6,18 @@ use std::collections::{HashMap, HashSet};
 use ggclient_agent_storage::{LocalGameInput, SecretProtector, WorkspaceGameInput};
 use ggclient_api::{ApiError, DeviceApi, GameInstallationRequest, HttpDeviceApi};
 use ggclient_ipc::{
-    EndMaintenanceResult, GameHealth, GameSummary, GetLockdownStatusResult, GetStatusResult,
-    IpcError, IpcHandler, JournalSink, LaunchGameParams, LaunchGameResult, ListGamesResult,
-    LockdownApplyParams, LockdownApplyResult, LockdownRemoveResult, LockdownStatusResult,
-    PingResult, SetupCompleteParams, SetupCompleteResult, SetupConnectParams, SetupConnectResult,
-    SetupConnectedWorkspace, SetupGame, SetupGamesResult, SetupSetGamePathParams,
-    SetupSetGamePathResult, SetupStateResult, StaffLockResult, StaffUnlockParams,
-    StaffUnlockResult, SuperadminUnlockParams, CLIENT_KIND_ADMIN,
+    CheckForUpdatesResult, EndMaintenanceResult, GameHealth, GameSummary,
+    GetLockdownStatusResult, GetStatusResult, IpcError, IpcHandler, JournalSink, LaunchGameParams,
+    LaunchGameResult, ListGamesResult, LockdownApplyParams, LockdownApplyResult,
+    LockdownRemoveResult, LockdownStatusResult, PingResult, SetupCompleteParams,
+    SetupCompleteResult, SetupConnectParams, SetupConnectResult, SetupConnectedWorkspace,
+    SetupGame, SetupGamesResult, SetupSetGamePathParams, SetupSetGamePathResult,
+    SetupStateResult, StaffLockResult, StaffUnlockParams, StaffUnlockResult,
+    SuperadminUnlockParams, CLIENT_KIND_ADMIN,
 };
 use serde_json::Value;
 
-use crate::agent::{persist_provisioning, try_load_api};
+use crate::agent::{persist_provisioning, try_load_api, UpdateTrigger};
 use crate::config::Config;
 use crate::error::CoreError;
 use crate::launch::{
@@ -69,6 +70,7 @@ pub struct AgentIpcHandler {
     maintenance: Option<MaintenanceRuntime>,
     api: Option<Arc<dyn DeviceApi>>,
     path_checker: Arc<dyn PathExistence>,
+    update_trigger: Option<Arc<UpdateTrigger>>,
 }
 
 impl AgentIpcHandler {
@@ -89,6 +91,7 @@ impl AgentIpcHandler {
             maintenance: None,
             api: None,
             path_checker: Arc::new(SystemPathExistence),
+            update_trigger: None,
         }
     }
 
@@ -113,6 +116,13 @@ impl AgentIpcHandler {
     /// (portable tests inject a fake; Windows uses the real filesystem).
     pub fn with_path_checker(mut self, checker: Arc<dyn PathExistence>) -> Self {
         self.path_checker = checker;
+        self
+    }
+
+    /// Shares the runtime's update-loop wake-up handle so kiosk startup can
+    /// request a prompt automatic update check.
+    pub fn with_update_trigger(mut self, trigger: Arc<UpdateTrigger>) -> Self {
+        self.update_trigger = Some(trigger);
         self
     }
 
@@ -678,6 +688,21 @@ impl IpcHandler for AgentIpcHandler {
     async fn get_lockdown_status(&self) -> Result<GetLockdownStatusResult, IpcError> {
         self.require_provisioned()?;
         lockdown_status_for_kiosk(&self.store)
+    }
+
+    async fn check_for_updates(&self) -> Result<CheckForUpdatesResult, IpcError> {
+        if !self.config.auto_update {
+            return Ok(CheckForUpdatesResult { triggered: false });
+        }
+        let Some(trigger) = self.update_trigger.as_ref() else {
+            return Ok(CheckForUpdatesResult { triggered: false });
+        };
+        trigger.request();
+        tracing::info!(
+            event = "update.check_requested",
+            "kiosk launch requested an immediate update check"
+        );
+        Ok(CheckForUpdatesResult { triggered: true })
     }
 
     async fn get_setup_state(&self) -> Result<SetupStateResult, IpcError> {

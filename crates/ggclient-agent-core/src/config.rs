@@ -19,7 +19,7 @@ pub const ENV_UPDATE_REPO: &str = "GGCLIENT_UPDATE_REPO";
 pub const ENV_GITHUB_TOKEN: &str = "GGCLIENT_GITHUB_TOKEN";
 pub const DEFAULT_UPDATE_INTERVAL_S: u64 = 86_400;
 pub const MIN_UPDATE_INTERVAL_S: u64 = 3_600;
-pub const INITIAL_UPDATE_DELAY_S: u64 = 60;
+pub const INITIAL_UPDATE_DELAY_S: u64 = 10;
 
 /// Non-secret agent configuration loaded from `agent.toml` plus environment
 /// overrides (`GGDESK_API_BASE_URL`, `GGDESK_STATE_DIR`, and `GGCLIENT_*`

@@ -617,11 +617,11 @@ impl ServiceRestarter for NoopRestarter {
 }
 
 #[test]
-fn update_initial_delay_is_about_60s_with_jitter() {
-    assert_eq!(initial_update_delay(0.0, 0.0), Duration::from_secs(60));
-    assert_eq!(initial_update_delay(0.2, 0.0), Duration::from_secs(48));
-    assert_eq!(initial_update_delay(0.2, 0.5), Duration::from_secs(60));
-    assert_eq!(initial_update_delay(0.2, 1.0), Duration::from_secs(72));
+fn update_initial_delay_is_short_with_jitter() {
+    assert_eq!(initial_update_delay(0.0, 0.0), Duration::from_secs(10));
+    assert_eq!(initial_update_delay(0.2, 0.0), Duration::from_secs(8));
+    assert_eq!(initial_update_delay(0.2, 0.5), Duration::from_secs(10));
+    assert_eq!(initial_update_delay(0.2, 1.0), Duration::from_secs(12));
 }
 
 // ---------------------------------------------------------------------------

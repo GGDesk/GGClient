@@ -740,6 +740,7 @@ where
         Arc::clone(&status),
     )
     .with_update(updater, restarter);
+    let update_trigger = runtime.update_trigger();
     #[cfg(windows)]
     let lockdown_controller: Arc<dyn LockdownController> =
         Arc::new(ggclient_platform_windows::WindowsLockdownController);
@@ -785,6 +786,9 @@ where
     .with_maintenance(maintenance.clone());
     if let Some(api) = api.clone() {
         kiosk_handler = kiosk_handler.with_api(api);
+    }
+    if let Some(trigger) = update_trigger {
+        kiosk_handler = kiosk_handler.with_update_trigger(trigger);
     }
     let handler: Arc<dyn IpcHandler> = Arc::new(kiosk_handler);
     let admin_handler: Arc<dyn IpcHandler> = Arc::new(AdminIpcHandler::new(

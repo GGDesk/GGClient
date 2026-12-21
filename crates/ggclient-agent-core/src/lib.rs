@@ -25,7 +25,7 @@ use ggclient_agent_storage::StateStore;
 
 pub use agent::{
     initial_update_delay, provision, run_agent, run_heartbeat_loop, run_sync_loop, run_update_loop,
-    sync_once, try_load_api, AgentRuntime, SyncReport,
+    sync_once, try_load_api, AgentRuntime, SyncReport, UpdateTrigger,
 };
 pub use command::{
     ack_pending_outbox, decide_command, execute_pending_commands, AckReport, CommandDecision,

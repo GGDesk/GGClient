@@ -16,7 +16,9 @@
 //!   `path_added`/`path_source` flags, and setup request paths are forwarded
 //!   once to the local agent and never echoed back. Staff, super admin and
 //!   setup IPC errors are re-worded here so raw agent messages, paths or stack
-//!   traces never reach the webview.
+//!   traces never reach the webview. Kiosk startup additionally wakes the
+//!   agent's isolated update loop via `check_for_updates`; that call is
+//!   internal to the Rust shell and is not a Tauri command.
 
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -39,6 +41,8 @@ use tauri::{AppHandle, Manager, State};
 
 const WINDOW_LABEL: &str = "main";
 const WINDOW_MODE_WATCH_INTERVAL: Duration = Duration::from_secs(3);
+const UPDATE_TRIGGER_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+const UPDATE_TRIGGER_MAX_ATTEMPTS: u32 = 20;
 const DEFAULT_API_BASE_URL: &str = "https://ggapi.sparklee.space/api/v1";
 const DEFAULT_TENANT_SLUG: &str = "ggdesk";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -238,6 +242,44 @@ async fn watch_for_kiosk_mode(app: AppHandle) {
             }
         }
         tokio::time::sleep(WINDOW_MODE_WATCH_INTERVAL).await;
+    }
+}
+
+fn should_retry_update_trigger(error: &CommandError) -> bool {
+    error.code == "agent_unreachable"
+}
+
+/// Returns how long to wait before the next launch update-trigger attempt,
+/// or `None` when the request should stop. Only transient transport failures
+/// retry, and only for the bounded startup window; old agents
+/// (`unsupported_method`), disabled auto-update (`triggered: false`) and any
+/// other response are final.
+fn next_update_trigger_retry_delay(
+    attempt: u32,
+    result: &Result<Value, CommandError>,
+) -> Option<Duration> {
+    match result {
+        Err(error)
+            if should_retry_update_trigger(error)
+                && attempt + 1 < UPDATE_TRIGGER_MAX_ATTEMPTS =>
+        {
+            Some(UPDATE_TRIGGER_RETRY_INTERVAL)
+        }
+        _ => None,
+    }
+}
+
+/// Kiosk startup asks the agent to wake its isolated update loop as soon as
+/// the local IPC endpoint is reachable, so a launch does not wait for the
+/// agent's jittered initial delay. Internal to the Rust shell: this method is
+/// intentionally absent from `invoke_handler` and never exposed to the webview.
+async fn request_update_check_on_launch() {
+    for attempt in 0..UPDATE_TRIGGER_MAX_ATTEMPTS {
+        let result = ipc_request("check_for_updates", json!({})).await;
+        match next_update_trigger_retry_delay(attempt, &result) {
+            Some(delay) => tokio::time::sleep(delay).await,
+            None => return,
+        }
     }
 }
 
@@ -1595,6 +1637,7 @@ pub fn run() {
                 let _ = apply_window_mode(&window, false);
             }
             tauri::async_runtime::spawn(watch_for_kiosk_mode(handle));
+            tauri::async_runtime::spawn(request_update_check_on_launch());
             Ok(())
         })
         .on_window_event(|window, event| {

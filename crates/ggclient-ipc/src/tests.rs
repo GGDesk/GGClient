@@ -20,9 +20,9 @@ use crate::framing::{decode_frame, encode_frame, FrameError};
 #[cfg(unix)]
 use crate::unix::{verify_peer_uid, UnixIpcClient, UnixSocketServer};
 use crate::{
-    dispatch_request, dispatch_request_async, EndMaintenanceResult, GameHealth, GameSummary,
-    GetLockdownStatusResult, GetStatusResult, IpcError, IpcHandler, LaunchGameParams,
-    LaunchGameResult, ListGamesResult, LockdownApplyParams, LockdownApplyResult,
+    dispatch_request, dispatch_request_async, CheckForUpdatesResult, EndMaintenanceResult,
+    GameHealth, GameSummary, GetLockdownStatusResult, GetStatusResult, IpcError, IpcHandler,
+    LaunchGameParams, LaunchGameResult, ListGamesResult, LockdownApplyParams, LockdownApplyResult,
     LockdownRemoveResult, LockdownStatusResult, MethodKind, PingResult, Request,
     SetupCompleteParams, SetupCompleteResult, SetupConnectParams, SetupConnectResult,
     SetupConnectedWorkspace, SetupGamesResult, SetupSetGamePathParams, SetupSetGamePathResult,
@@ -38,6 +38,7 @@ struct FakeHandler {
     list_games_calls: AtomicUsize,
     launch_game_calls: AtomicUsize,
     superadmin_calls: AtomicUsize,
+    check_for_updates_calls: AtomicUsize,
     fail_status: bool,
 }
 
@@ -49,6 +50,7 @@ impl FakeHandler {
             list_games_calls: AtomicUsize::new(0),
             launch_game_calls: AtomicUsize::new(0),
             superadmin_calls: AtomicUsize::new(0),
+            check_for_updates_calls: AtomicUsize::new(0),
             fail_status: false,
         }
     }
@@ -60,6 +62,7 @@ impl FakeHandler {
             list_games_calls: AtomicUsize::new(0),
             launch_game_calls: AtomicUsize::new(0),
             superadmin_calls: AtomicUsize::new(0),
+            check_for_updates_calls: AtomicUsize::new(0),
             fail_status: true,
         }
     }
@@ -196,6 +199,12 @@ impl IpcHandler for FakeHandler {
         _params: &SetupCompleteParams,
     ) -> Result<SetupCompleteResult, IpcError> {
         Ok(SetupCompleteResult { completed: true })
+    }
+
+    async fn check_for_updates(&self) -> Result<CheckForUpdatesResult, IpcError> {
+        self.check_for_updates_calls
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(CheckForUpdatesResult { triggered: true })
     }
 }
 
@@ -954,6 +963,7 @@ async fn admin_socket_requires_admin_client_kind_and_enforces_method_isolation()
         "get_setup_games",
         "setup_set_game_path",
         "setup_complete",
+        "check_for_updates",
     ] {
         let response = client
             .admin_request(method, json!({}), Duration::from_secs(3))
@@ -1225,6 +1235,7 @@ async fn setup_methods_are_kiosk_only_and_validate_params_before_dispatch() {
             json!({"game_id": "default-valorant", "exe_path": "/opt/g.exe"}),
         ),
         ("setup_complete", json!({})),
+        ("check_for_updates", json!({})),
     ] {
         let resp = dispatch_request_async(
             &admin,
@@ -1326,6 +1337,74 @@ async fn superadmin_unlock_is_kiosk_only_and_validates_params_before_dispatch() 
             id: "admin".into(),
             method: "superadmin_unlock".into(),
             params: json!({ "password": secret }),
+        },
+    )
+    .await;
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "unsupported_method");
+}
+
+#[tokio::test]
+async fn check_for_updates_is_kiosk_only_and_requires_literal_empty_params() {
+    let handler = FakeHandler::new();
+    let call = |params: serde_json::Value| async {
+        dispatch_request_async(
+            &handler,
+            Request {
+                id: "update".into(),
+                method: "check_for_updates".into(),
+                params,
+            },
+        )
+        .await
+    };
+
+    let kind = MethodKind::parse("check_for_updates").expect("known method");
+    assert_eq!(kind.required_client_kind(), Some(crate::CLIENT_KIND_KIOSK));
+    assert_ne!(kind.required_client_kind(), Some(crate::CLIENT_KIND_ADMIN));
+
+    let ok = call(json!({})).await;
+    assert!(ok.ok, "{:?}", ok.error);
+    assert_eq!(ok.result, Some(json!({ "triggered": true })));
+    assert_eq!(handler.check_for_updates_calls.load(Ordering::SeqCst), 1);
+
+    for bad in [
+        json!(null),
+        json!([]),
+        json!(""),
+        json!({ "extra": true }),
+    ] {
+        let resp = call(bad.clone()).await;
+        assert!(!resp.ok, "bad params {bad:?} unexpectedly accepted");
+        assert_eq!(resp.error.unwrap().code, "invalid_request", "{bad:?}");
+    }
+    assert_eq!(
+        handler.check_for_updates_calls.load(Ordering::SeqCst),
+        1,
+        "handler must not run for invalid params"
+    );
+
+    // The sync dispatcher refuses this async method instead of running it.
+    let sync_resp = dispatch_request(
+        &handler,
+        Request {
+            id: "sync".into(),
+            method: "check_for_updates".into(),
+            params: json!({}),
+        },
+    );
+    assert!(!sync_resp.ok);
+    assert_eq!(sync_resp.error.unwrap().code, "invalid_request");
+    assert_eq!(handler.check_for_updates_calls.load(Ordering::SeqCst), 1);
+
+    // Admin-kind handlers cannot call it even with valid params.
+    let admin = AdminFakeHandler::new();
+    let resp = dispatch_request_async(
+        &admin,
+        Request {
+            id: "admin".into(),
+            method: "check_for_updates".into(),
+            params: json!({}),
         },
     )
     .await;

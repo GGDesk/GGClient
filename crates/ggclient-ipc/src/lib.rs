@@ -2,9 +2,10 @@
 //!
 //! Framing is a 4-byte little-endian length prefix followed by UTF-8 JSON,
 //! capped at 64 KiB per frame. Exposes `ping`, `get_status`, cached `list_games`,
-//! `launch_game`, the kiosk first-run setup methods, the audited staff
-//! lockdown methods and the super admin maintenance unlock; every other
-//! method is rejected with `unsupported_method`.
+//! `launch_game`, the kiosk first-run setup methods, the kiosk prompt
+//! update-check trigger, the audited staff lockdown methods and the super
+//! admin maintenance unlock; every other method is rejected with
+//! `unsupported_method`.
 //! New setup requests are validated here before any handler or OS call runs.
 
 use std::sync::Arc;
@@ -533,6 +534,17 @@ impl SetupCompleteParams {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SetupCompleteResult {
     pub completed: bool,
+}
+
+// ---- Kiosk update trigger DTOs ----
+
+/// Result of a kiosk request to run an automatic update check promptly.
+/// `triggered: false` means automatic updates are disabled or no update loop
+/// is configured; the request is a non-blocking wake-up, never the check
+/// result itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckForUpdatesResult {
+    pub triggered: bool,
 }
 
 // ---- Kiosk lockdown / maintenance DTOs ----

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use ggclient_api::{DeviceApi, DeviceMeResponse, HeartbeatRequest, HttpDeviceApi}
 use ggclient_ipc::ShutdownSignal;
 use ggclient_updater::{ServiceRestarter, UpdateClient, Version};
 use serde_json::json;
+use tokio::sync::Notify;
 
 use crate::command::{ack_pending_outbox, execute_pending_commands};
 use crate::config::{Config, INITIAL_UPDATE_DELAY_S};
@@ -16,6 +18,48 @@ use crate::heartbeat::{
 };
 use crate::time::{apply_jitter, iso, parse_iso, Clock, Jitter, RuntimeStatus};
 use crate::{lock_store, SharedStore};
+
+/// Coalescing wake-up handle for the isolated update loop. A request (for
+/// example from kiosk startup over IPC) cuts short the current initial-delay
+/// or interval wait so the next check runs promptly; multiple requests before
+/// a check starts collapse into one check.
+#[derive(Debug, Default)]
+pub struct UpdateTrigger {
+    pending: AtomicBool,
+    notify: Notify,
+}
+
+impl UpdateTrigger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a request for an immediate update check and wakes a waiting
+    /// update loop. Never blocks; safe to call from any async task.
+    pub fn request(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Returns whether a request is currently pending (test/diagnostic only).
+    #[cfg(test)]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::SeqCst)
+    }
+
+    async fn notified(&self) {
+        loop {
+            if self.pending.load(Ordering::SeqCst) {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
 
 /// Runtime dependencies for the portable agent loops.
 #[derive(Clone)]
@@ -30,6 +74,7 @@ pub struct AgentRuntime {
     pub status: Arc<RuntimeStatus>,
     pub updater: Option<Arc<UpdateClient>>,
     pub restarter: Option<Arc<dyn ServiceRestarter>>,
+    update_trigger: Arc<UpdateTrigger>,
 }
 
 impl AgentRuntime {
@@ -55,6 +100,7 @@ impl AgentRuntime {
             status,
             updater: None,
             restarter: None,
+            update_trigger: Arc::new(UpdateTrigger::new()),
         }
     }
 
@@ -66,6 +112,16 @@ impl AgentRuntime {
         self.updater = Some(updater);
         self.restarter = Some(restarter);
         self
+    }
+
+    /// Returns the shared trigger for the configured update loop, or `None`
+    /// when automatic updates are disabled or no update client is configured.
+    pub fn update_trigger(&self) -> Option<Arc<UpdateTrigger>> {
+        if self.config.auto_update && self.updater.is_some() {
+            Some(Arc::clone(&self.update_trigger))
+        } else {
+            None
+        }
     }
 }
 
@@ -679,20 +735,17 @@ pub async fn run_sync_loop(runtime: &AgentRuntime, mut shutdown: ShutdownSignal)
     }
 }
 
-/// Initial delay before the first automatic update check: about 60 seconds
-/// with the configured symmetric jitter.
+/// Initial delay before the first automatic update check: about 10 seconds
+/// with the configured symmetric jitter, so startup/launch picks up updates quickly.
 pub fn initial_update_delay(jitter_fraction: f64, unit: f64) -> Duration {
-    apply_jitter(
-        Duration::from_secs(INITIAL_UPDATE_DELAY_S),
-        jitter_fraction,
-        unit,
-    )
+    apply_jitter(Duration::from_secs(10), jitter_fraction, unit)
 }
 
-/// Isolated periodic update loop. It waits for the jittered initial delay,
-/// checks/stages (and on Windows swaps + restarts), then waits the configured
-/// interval. Every check/apply failure is caught and logged so heartbeat and
-/// sync loops are never disrupted.
+/// Isolated periodic update loop. It waits for the jittered initial delay (or
+/// an immediate trigger from kiosk startup), checks/stages (and on Windows
+/// swaps + restarts), then waits the configured interval (which a later
+/// trigger can also cut short). Every check/apply failure is caught and logged
+/// so heartbeat and sync loops are never disrupted.
 pub async fn run_update_loop(runtime: &AgentRuntime, shutdown: ShutdownSignal) {
     if !runtime.config.auto_update {
         tracing::info!(
@@ -720,6 +773,43 @@ pub async fn run_update_loop(runtime: &AgentRuntime, shutdown: ShutdownSignal) {
     .await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateWait {
+    Shutdown,
+    Triggered,
+    Elapsed,
+}
+
+async fn wait_for_update_or_shutdown(
+    trigger: &UpdateTrigger,
+    signal: &mut ShutdownSignal,
+    duration: Duration,
+) -> UpdateWait {
+    if signal.is_shutdown() {
+        return UpdateWait::Shutdown;
+    }
+    let notified = trigger.notified();
+    tokio::pin!(notified);
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => {
+            if signal.is_shutdown() {
+                UpdateWait::Shutdown
+            } else {
+                UpdateWait::Elapsed
+            }
+        }
+        _ = &mut notified => {
+            if signal.is_shutdown() {
+                UpdateWait::Shutdown
+            } else {
+                trigger.take_pending();
+                UpdateWait::Triggered
+            }
+        }
+        _ = signal.cancelled() => UpdateWait::Shutdown,
+    }
+}
+
 pub(crate) async fn run_update_loop_with_schedule(
     runtime: &AgentRuntime,
     updater: &UpdateClient,
@@ -727,7 +817,10 @@ pub(crate) async fn run_update_loop_with_schedule(
     initial_delay: Duration,
     interval: Duration,
 ) {
-    if wait_or_shutdown(&mut shutdown, initial_delay).await {
+    let trigger = Arc::clone(&runtime.update_trigger);
+    if wait_for_update_or_shutdown(trigger.as_ref(), &mut shutdown, initial_delay).await
+        == UpdateWait::Shutdown
+    {
         return;
     }
     let current_version = match Version::parse(env!("CARGO_PKG_VERSION")) {
@@ -745,8 +838,14 @@ pub(crate) async fn run_update_loop_with_schedule(
         if shutdown.is_shutdown() {
             break;
         }
+        trigger.take_pending();
         perform_update_check(runtime, updater, &current_version).await;
-        if wait_or_shutdown(&mut shutdown, interval).await {
+        // Triggers that arrive while a check is already running are coalesced
+        // into that check; a request after this point wakes the interval wait.
+        trigger.take_pending();
+        if wait_for_update_or_shutdown(trigger.as_ref(), &mut shutdown, interval).await
+            == UpdateWait::Shutdown
+        {
             break;
         }
     }
