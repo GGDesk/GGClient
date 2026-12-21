@@ -1,0 +1,27 @@
+[package]
+name = "ggclient-kiosk"
+version = "0.1.0"
+description = "GGDesk Kiosk — customer sign-in and premium gaming launcher for GGDesk station PCs."
+authors = ["GGDesk"]
+edition = "2021"
+rust-version = "1.77"
+
+# The kiosk is intentionally its own workspace and is NOT a member of the
+# GGClient root workspace. The path dependency on ggclient-ipc still resolves
+# through that crate's own workspace inheritance.
+[workspace]
+
+[lib]
+name = "ggclient_kiosk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+url = "2"
+ggclient-ipc = { path = "../../../crates/ggclient-ipc" }

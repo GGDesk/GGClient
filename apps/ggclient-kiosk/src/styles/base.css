@@ -1,0 +1,464 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   GGDesk Kiosk — design system
+   Dark-first station launcher. Original styles built on the GGDesk visual
+   language: deep ink surfaces, electric blue, lime calls to action and the
+   self-hosted Inter Tight variable typeface (SIL OFL 1.1, see OFL.txt).
+   ========================================================================== */
+
+@font-face {
+  font-family: "Inter Tight";
+  src: url("../assets/fonts/inter-tight-latin-var.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ---------------------------------- Tokens -------------------------------- */
+:root {
+  color-scheme: dark;
+
+  --font: "Inter Tight", "Inter", "Segoe UI Variable Display", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+
+  --bg: #07090d;
+  --surface: #11141b;
+  --surface-2: #171b24;
+  --line: rgba(235, 240, 255, 0.09);
+  --line-strong: rgba(235, 240, 255, 0.18);
+  --ink: #f5f7fb;
+  --ink-soft: rgba(235, 240, 255, 0.68);
+  --ink-mute: rgba(235, 240, 255, 0.46);
+
+  --blue: #2c5bff;
+  --blue-bright: #4d75ff;
+  --blue-deep: #1638d8;
+  --blue-light: #a9bcff;
+  --lime: #d9f44b;
+  --lime-bright: #e6fb6a;
+  --lime-deep: #c8e737;
+  --lime-ink: #0b1005;
+  --green: #7ce8a8;
+  --amber: #ffb224;
+  --red: #ff6b6b;
+  --focus: #9bb0ff;
+
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring: cubic-bezier(0.3, 0.85, 0.35, 1.05);
+}
+
+/* ----------------------------------- Base ---------------------------------- */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  min-height: 100%;
+  background: var(--bg);
+  -webkit-text-size-adjust: 100%;
+  scrollbar-color: rgba(235, 240, 255, 0.2) var(--bg);
+  scrollbar-width: thin;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(235, 240, 255, 0.16);
+  border-radius: 999px;
+  border: 2px solid var(--bg);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(235, 240, 255, 0.28);
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.5;
+  font-feature-settings: "ss01" on, "cv05" on;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  overflow-x: clip;
+}
+
+#root {
+  min-height: 100dvh;
+  isolation: isolate;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+a {
+  color: inherit;
+}
+
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+input:focus-visible {
+  outline: none;
+}
+
+::selection {
+  background: rgba(217, 244, 75, 0.86);
+  color: var(--lime-ink);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------------------------------- Shared --------------------------------- */
+.spinner {
+  display: inline-flex;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: currentColor;
+}
+
+.spinner svg {
+  width: 100%;
+  height: 100%;
+  animation: kiosk-spin 0.8s linear infinite;
+}
+
+@keyframes kiosk-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Brand ---------------------------------------------------------------------- */
+.brand {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  user-select: none;
+}
+
+.brand__visual {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand__mark {
+  width: 33px;
+  height: 33px;
+  flex: none;
+  filter: drop-shadow(0 7px 14px rgba(44, 91, 255, 0.35));
+}
+
+.brand__name {
+  font-size: 20px;
+  font-weight: 750;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  color: #ffffff;
+  white-space: nowrap;
+}
+
+.brand__desk {
+  color: rgba(245, 247, 251, 0.86);
+  font-weight: 660;
+}
+
+.brand__kiosk {
+  margin-left: 1px;
+  padding: 4px 8px 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 244, 75, 0.26);
+  background: rgba(217, 244, 75, 0.1);
+  color: var(--lime);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+/* Status pills ---------------------------------------------------------------- */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 25px;
+  padding: 0 9px 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+}
+
+.status-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.status-pill--ok {
+  color: #8ff0b7;
+  background: rgba(124, 232, 168, 0.1);
+  border-color: rgba(124, 232, 168, 0.28);
+}
+
+.status-pill--ok .status-pill__dot {
+  box-shadow: 0 0 0 3px rgba(124, 232, 168, 0.16);
+}
+
+.status-pill--warn {
+  color: #ffc65c;
+  background: rgba(255, 178, 36, 0.1);
+  border-color: rgba(255, 178, 36, 0.3);
+}
+
+.status-pill--warn .status-pill__dot {
+  box-shadow: 0 0 0 3px rgba(255, 178, 36, 0.16);
+}
+
+.status-pill--danger {
+  color: #ff9494;
+  background: rgba(255, 107, 107, 0.1);
+  border-color: rgba(255, 107, 107, 0.28);
+}
+
+.status-pill--danger .status-pill__dot {
+  box-shadow: 0 0 0 3px rgba(255, 107, 107, 0.16);
+}
+
+.status-pill--info {
+  color: #a9bcff;
+  background: rgba(77, 117, 255, 0.13);
+  border-color: rgba(77, 117, 255, 0.34);
+}
+
+.status-pill--muted {
+  color: var(--ink-soft);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--line);
+}
+
+.status-pill--muted .status-pill__dot {
+  animation: kiosk-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes kiosk-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Health pills ---------------------------------------------------------------- */
+.health-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.015em;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+}
+
+.health-pill__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.health-pill--ok {
+  color: #8ff0b7;
+  background: rgba(124, 232, 168, 0.09);
+  border-color: rgba(124, 232, 168, 0.22);
+}
+
+.health-pill--warn {
+  color: #ffc65c;
+  background: rgba(255, 178, 36, 0.09);
+  border-color: rgba(255, 178, 36, 0.24);
+}
+
+.health-pill--danger {
+  color: #ff9494;
+  background: rgba(255, 107, 107, 0.1);
+  border-color: rgba(255, 107, 107, 0.26);
+}
+
+.health-pill--neutral {
+  color: #b7c3e6;
+  background: rgba(140, 165, 255, 0.08);
+  border-color: rgba(140, 165, 255, 0.2);
+}
+
+.health-pill--muted {
+  color: var(--ink-mute);
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line);
+}
+
+/* Retry button ----------------------------------------------------------------- */
+.retry-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+  transition:
+    background 0.2s,
+    border-color 0.2s,
+    transform 0.15s;
+}
+
+.retry-button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.retry-button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.retry-button:disabled {
+  opacity: 0.72;
+  cursor: progress;
+}
+
+.retry-button:disabled .retry-button__icon {
+  animation: kiosk-spin 1.1s linear infinite;
+}
+
+.retry-button__icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+/* Boot screen ------------------------------------------------------------------ */
+.boot-screen {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(80% 80% at 50% 32%, rgba(44, 91, 255, 0.18), transparent 62%),
+    #07090d;
+}
+
+.boot-screen__inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.boot-screen__mark {
+  width: 64px;
+  height: 64px;
+  filter: drop-shadow(0 20px 32px rgba(44, 91, 255, 0.42));
+}
+
+.boot-screen__text {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink-soft);
+  letter-spacing: 0.01em;
+}
+
+.boot-screen__spinner {
+  width: 15px;
+  height: 15px;
+  color: var(--lime);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner svg,
+  .status-pill--muted .status-pill__dot {
+    animation-duration: 2.2s;
+  }
+}

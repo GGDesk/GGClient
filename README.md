@@ -1,13 +1,16 @@
-# GGClient Agent (Phase 1 + auto-update)
+# GGClient Agent (Phase 1 + auto-update) + GGDesk Kiosk
 
 Rust Windows service / console agent for GGDesk client PCs (workspace version
 `0.2.0`). Phase 1 covers the agent foundation: device provisioning with
 protected credential storage, heartbeating with backoff, `/device/me` state
-sync, the execute-once command pipeline and local authenticated IPC. The
-auto-update follow-up adds portable update checking/staging/swap core, an
-isolated agent update loop, Windows service restart orchestration and a tagged
-GitHub release workflow. Game launching, the kiosk UI/Tauri updater, staff
-access, offline enforcement, code signing and installers are later phases.
+sync, the execute-once command pipeline and local authenticated IPC (including
+the cached `list_games` snapshot). The auto-update follow-up adds portable
+update checking/staging/swap core, an isolated agent update loop, Windows
+service restart orchestration and a tagged GitHub release workflow. The
+customer-facing kiosk app lives in `apps/ggclient-kiosk/` (its own Tauri 2 +
+React/TypeScript workspace, not a member of the root workspace). Game
+launching, the Tauri updater, staff access, offline enforcement, code signing
+and installers are later phases.
 
 ## Workspace layout
 
@@ -15,6 +18,7 @@ access, offline enforcement, code signing and installers are later phases.
 GGClient/
 ├── Cargo.toml / Cargo.lock        workspace (Rust stable, edition 2021, version 0.2.0)
 ├── apps/ggclient-agent/           binary: service/console host, provision, status, update-check, install
+├── apps/ggclient-kiosk/           Tauri 2 + React/TS customer kiosk app (own workspace; see its README)
 ├── crates/
 │   ├── ggclient-api/              typed /api/v1/device client (reqwest + rustls)
 │   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, IPC handler, update loop
