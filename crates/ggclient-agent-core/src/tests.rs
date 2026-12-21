@@ -11,16 +11,23 @@ use ggclient_api::{
     HeartbeatRequest, HeartbeatResponse, PcSnapshot,
 };
 use ggclient_ipc::{IpcHandler, ShutdownController};
+use ggclient_updater::{ServiceRestarter, UpdateClient, UpdateSource};
 use serde_json::json;
 use tempfile::tempdir;
 use uuid::Uuid;
 
-use crate::agent::{provision, sync_once, AgentRuntime};
+use crate::agent::{
+    initial_update_delay, provision, run_sync_loop, run_update_loop, run_update_loop_with_schedule,
+    sync_once, AgentRuntime,
+};
 use crate::command::{
     ack_pending_outbox, decide_command, execute_pending_commands, CommandDecision,
     PHASE1_COMMAND_ALLOWLIST, UNSUPPORTED_COMMAND_ERROR,
 };
-use crate::config::{Config, ENV_API_BASE_URL, ENV_STATE_DIR};
+use crate::config::{
+    Config, DEFAULT_UPDATE_INTERVAL_S, ENV_API_BASE_URL, ENV_AUTO_UPDATE, ENV_GITHUB_TOKEN,
+    ENV_STATE_DIR, ENV_UPDATE_INTERVAL_S, ENV_UPDATE_REPO, ENV_UPDATE_URL, MIN_UPDATE_INTERVAL_S,
+};
 use crate::error::CoreError;
 use crate::heartbeat::{AttemptOutcome, HeartbeatConfig, HeartbeatMachine, MAX_RETRY_AFTER};
 use crate::instance::{DevFileInstanceGuard, InstanceGuard};
@@ -397,6 +404,123 @@ device_token = "must-not-be-config"
     );
     let err = result.unwrap_err();
     assert!(matches!(err, CoreError::Config(_)));
+
+    let token_in_toml = Config::from_toml_str(
+        r#"
+api_base_url = "http://127.0.0.1:8000"
+github_token = "must-not-be-in-config"
+"#,
+    );
+    assert!(
+        token_in_toml.is_err(),
+        "GitHub token must only come from the environment"
+    );
+}
+
+#[test]
+fn config_update_defaults_clamps_validation_and_debug_redaction() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("missing.toml");
+    let defaults = Config::load_with_env(&missing, |key| match key {
+        ENV_API_BASE_URL => Some("http://127.0.0.1:8000".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(defaults.auto_update);
+    assert_eq!(defaults.update_interval_s, DEFAULT_UPDATE_INTERVAL_S);
+    assert_eq!(defaults.update_interval_s, 86_400);
+    assert_eq!(defaults.update_url, None);
+    assert_eq!(defaults.update_repo, None);
+    assert_eq!(defaults.github_token, None);
+    assert_eq!(defaults.update_source().unwrap().kind(), "github_release");
+
+    let overridden = Config::load_with_env(&missing, |key| match key {
+        ENV_API_BASE_URL => Some("http://127.0.0.1:8000".into()),
+        ENV_AUTO_UPDATE => Some("false".into()),
+        ENV_UPDATE_INTERVAL_S => Some("100".into()),
+        ENV_UPDATE_URL => Some("https://updates.example.test/manifest.json".into()),
+        ENV_UPDATE_REPO => Some("fork/GGClient".into()),
+        ENV_GITHUB_TOKEN => Some("ghp_secret_token_value".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(!overridden.auto_update);
+    assert_eq!(overridden.update_interval_s, MIN_UPDATE_INTERVAL_S);
+    assert_eq!(overridden.update_interval_s, 3_600);
+    assert_eq!(overridden.update_interval().as_secs(), 3_600);
+    assert_eq!(
+        overridden.update_url.as_deref(),
+        Some("https://updates.example.test/manifest.json")
+    );
+    assert_eq!(overridden.update_repo.as_deref(), Some("fork/GGClient"));
+    assert_eq!(
+        overridden.github_token.as_deref(),
+        Some("ghp_secret_token_value")
+    );
+    let debug = format!("{overridden:?}");
+    assert!(!debug.contains("ghp_secret_token_value"), "{debug}");
+    assert!(!debug.contains("updates.example.test"), "{debug}");
+    assert!(!debug.contains("fork/GGClient"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+    assert_eq!(
+        overridden.update_source().unwrap().kind(),
+        "custom_manifest"
+    );
+
+    let high = Config::load_with_env(&missing, |key| match key {
+        ENV_API_BASE_URL => Some("http://127.0.0.1:8000".into()),
+        ENV_AUTO_UPDATE => Some("true".into()),
+        ENV_UPDATE_INTERVAL_S => Some("7200".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(high.auto_update);
+    assert_eq!(high.update_interval_s, 7200);
+
+    for (key, value) in [
+        (ENV_AUTO_UPDATE, "maybe"),
+        (ENV_UPDATE_INTERVAL_S, "not-a-number"),
+        (ENV_UPDATE_URL, "http://example.test/manifest.json"),
+        (ENV_UPDATE_REPO, "not-a-repo"),
+        (ENV_GITHUB_TOKEN, "bad token with spaces"),
+    ] {
+        let result = Config::load_with_env(&missing, |k| match k {
+            ENV_API_BASE_URL => Some("http://127.0.0.1:8000".into()),
+            _ if k == key => Some(value.into()),
+            _ => None,
+        });
+        assert!(
+            result.is_err(),
+            "expected hard config error for {key}={value:?}"
+        );
+    }
+
+    let mut github = Config::minimal("http://127.0.0.1:8000", dir.path().to_path_buf()).unwrap();
+    github.update_repo = Some("fork/GGClient".into());
+    github.github_token = Some("ghp_secret_token_value".into());
+    github.normalize_and_validate().unwrap();
+    let github_source = github.update_source().unwrap();
+    assert_eq!(github_source.kind(), "github_release");
+    let source_debug = format!("{github_source:?}");
+    assert!(!source_debug.contains("ghp_secret_token_value"));
+    assert!(!source_debug.contains("fork/GGClient"));
+}
+
+struct NoopRestarter;
+
+#[async_trait]
+impl ServiceRestarter for NoopRestarter {
+    async fn restart(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn update_initial_delay_is_about_60s_with_jitter() {
+    assert_eq!(initial_update_delay(0.0, 0.0), Duration::from_secs(60));
+    assert_eq!(initial_update_delay(0.2, 0.0), Duration::from_secs(48));
+    assert_eq!(initial_update_delay(0.2, 0.5), Duration::from_secs(60));
+    assert_eq!(initial_update_delay(0.2, 1.0), Duration::from_secs(72));
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +854,7 @@ async fn provision_validates_persists_snapshot_and_never_stores_plaintext_token(
         assert!(state.next_retry_at.is_none());
         assert_eq!(
             guard.get_meta("agent_version_seen").unwrap().as_deref(),
-            Some("0.1.0")
+            Some(env!("CARGO_PKG_VERSION"))
         );
         let journal = guard.journal_rows().unwrap();
         assert!(journal.iter().any(|j| j.event_type == "provisioning.saved"));
@@ -882,7 +1006,10 @@ async fn ipc_handler_reports_ping_and_status_from_live_state() {
 
     // Ensure the IPC error messages do not leak local paths.
     assert!(!err.message.contains(dir.path().to_string_lossy().as_ref()));
-    assert_eq!(IpcHandler::agent_version(&handler), "0.1.0");
+    assert_eq!(
+        IpcHandler::agent_version(&handler),
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1484,4 +1611,139 @@ async fn shutdown_before_start_exits_loops_immediately() {
     )
     .await
     .expect("already-cancelled loops must not wait for backoff");
+}
+
+#[tokio::test]
+async fn failed_update_checks_do_not_disturb_heartbeat_or_sync_loops() {
+    use std::net::TcpListener;
+
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = test_config(dir.path());
+    assert!(config.auto_update);
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let setup_api = FakeApi::new();
+    setup_api.push_me(Ok(make_me("available", 1, &[])));
+    provision(
+        &store,
+        setup_api.as_ref(),
+        &config,
+        TOKEN.as_bytes(),
+        protector.as_ref(),
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let updater = Arc::new(
+        UpdateClient::new(
+            UpdateSource::custom(&format!("http://{closed_port}/manifest.json")).unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let api = FakeApi::new();
+    api.push_heartbeat(Ok(heartbeat_ok("available", "2026-12-20T10:00:01Z")));
+    api.push_me(Ok(make_me("available", 1, &[])));
+    let status = Arc::new(RuntimeStatus::new());
+    let runtime = AgentRuntime::new(
+        config,
+        Arc::clone(&store),
+        Some(Arc::clone(&api) as Arc<dyn DeviceApi>),
+        Arc::clone(&protector),
+        Arc::clone(&clock),
+        Arc::new(FixedJitter::midpoint()),
+        json!({"os": "linux"}),
+        Arc::clone(&status),
+    )
+    .with_update(Arc::clone(&updater), Arc::new(NoopRestarter));
+
+    let (controller, signal) = ShutdownController::new();
+    let heartbeat_runtime = runtime.clone();
+    let sync_runtime = runtime.clone();
+    let update_runtime = runtime.clone();
+    let heartbeat_signal = signal.clone();
+    let sync_signal = signal.clone();
+    let update_signal = signal.clone();
+    let heartbeat_task = tokio::spawn(async move {
+        crate::agent::run_heartbeat_loop(&heartbeat_runtime, heartbeat_signal).await;
+    });
+    let sync_task = tokio::spawn(async move {
+        run_sync_loop(&sync_runtime, sync_signal).await;
+    });
+    let update_updater = Arc::clone(&updater);
+    let update_task = tokio::spawn(async move {
+        run_update_loop_with_schedule(
+            &update_runtime,
+            update_updater.as_ref(),
+            update_signal,
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+        )
+        .await;
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let state = { lock_store(&store).api_state().unwrap() };
+        if state.last_heartbeat_server_received_at.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "heartbeat loop did not persist a heartbeat in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !update_task.is_finished(),
+        "failed update checks must keep the update loop alive"
+    );
+    assert!(status.api_reachable());
+    assert_eq!(api.calls().iter().filter(|c| *c == "heartbeat").count(), 1);
+
+    controller.shutdown();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        heartbeat_task.await.unwrap();
+        sync_task.await.unwrap();
+        update_task.await.unwrap();
+    })
+    .await
+    .expect("all loops should stop promptly on shutdown");
+}
+
+#[tokio::test]
+async fn disabled_auto_update_loop_returns_without_waiting() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let mut config = test_config(dir.path());
+    config.auto_update = false;
+    let updater = Arc::new(
+        UpdateClient::new(UpdateSource::custom("http://127.0.0.1:1/manifest.json").unwrap())
+            .unwrap(),
+    );
+    let runtime = AgentRuntime::new(
+        config,
+        store,
+        None,
+        Arc::new(DevFallbackProtector::new()),
+        Arc::new(FakeClock::new()),
+        Arc::new(FixedJitter::midpoint()),
+        json!({}),
+        Arc::new(RuntimeStatus::new()),
+    )
+    .with_update(updater, Arc::new(NoopRestarter));
+    let (_controller, signal) = ShutdownController::new();
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        run_update_loop(&runtime, signal),
+    )
+    .await
+    .expect("disabled update loop must return immediately");
 }

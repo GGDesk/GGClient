@@ -5,15 +5,16 @@ use chrono::{DateTime, Utc};
 use ggclient_agent_storage::{CommandInput, GameAssignmentInput, Provisioning, ProvisioningInput};
 use ggclient_api::{DeviceApi, DeviceMeResponse, HeartbeatRequest, HttpDeviceApi};
 use ggclient_ipc::ShutdownSignal;
+use ggclient_updater::{ServiceRestarter, UpdateClient, Version};
 use serde_json::json;
 
 use crate::command::{ack_pending_outbox, execute_pending_commands};
-use crate::config::Config;
+use crate::config::{Config, INITIAL_UPDATE_DELAY_S};
 use crate::error::CoreError;
 use crate::heartbeat::{
     mark_api_success, mark_credential_invalid, AttemptOutcome, HeartbeatMachine,
 };
-use crate::time::{iso, parse_iso, Clock, Jitter, RuntimeStatus};
+use crate::time::{apply_jitter, iso, parse_iso, Clock, Jitter, RuntimeStatus};
 use crate::{lock_store, SharedStore};
 
 /// Runtime dependencies for the portable agent loops.
@@ -27,6 +28,8 @@ pub struct AgentRuntime {
     pub jitter: Arc<dyn Jitter>,
     pub hardware_info: serde_json::Value,
     pub status: Arc<RuntimeStatus>,
+    pub updater: Option<Arc<UpdateClient>>,
+    pub restarter: Option<Arc<dyn ServiceRestarter>>,
 }
 
 impl AgentRuntime {
@@ -50,7 +53,19 @@ impl AgentRuntime {
             jitter,
             hardware_info,
             status,
+            updater: None,
+            restarter: None,
         }
+    }
+
+    pub fn with_update(
+        mut self,
+        updater: Arc<UpdateClient>,
+        restarter: Arc<dyn ServiceRestarter>,
+    ) -> Self {
+        self.updater = Some(updater);
+        self.restarter = Some(restarter);
+        self
     }
 }
 
@@ -589,12 +604,171 @@ pub async fn run_sync_loop(runtime: &AgentRuntime, mut shutdown: ShutdownSignal)
     }
 }
 
-/// Runs heartbeat and sync loops concurrently until shutdown is requested.
+/// Initial delay before the first automatic update check: about 60 seconds
+/// with the configured symmetric jitter.
+pub fn initial_update_delay(jitter_fraction: f64, unit: f64) -> Duration {
+    apply_jitter(
+        Duration::from_secs(INITIAL_UPDATE_DELAY_S),
+        jitter_fraction,
+        unit,
+    )
+}
+
+/// Isolated periodic update loop. It waits for the jittered initial delay,
+/// checks/stages (and on Windows swaps + restarts), then waits the configured
+/// interval. Every check/apply failure is caught and logged so heartbeat and
+/// sync loops are never disrupted.
+pub async fn run_update_loop(runtime: &AgentRuntime, shutdown: ShutdownSignal) {
+    if !runtime.config.auto_update {
+        tracing::info!(
+            event = "update.disabled",
+            "automatic updates are disabled by configuration"
+        );
+        return;
+    }
+    let Some(updater) = runtime.updater.as_ref() else {
+        tracing::debug!(
+            event = "update.not_configured",
+            "no update client configured; automatic update loop idle"
+        );
+        return;
+    };
+    let initial = initial_update_delay(runtime.config.jitter_fraction, runtime.jitter.unit());
+    let interval = runtime.config.update_interval();
+    run_update_loop_with_schedule(
+        runtime,
+        updater.as_ref(),
+        shutdown.clone(),
+        initial,
+        interval,
+    )
+    .await;
+}
+
+pub(crate) async fn run_update_loop_with_schedule(
+    runtime: &AgentRuntime,
+    updater: &UpdateClient,
+    mut shutdown: ShutdownSignal,
+    initial_delay: Duration,
+    interval: Duration,
+) {
+    if wait_or_shutdown(&mut shutdown, initial_delay).await {
+        return;
+    }
+    let current_version = match Version::parse(env!("CARGO_PKG_VERSION")) {
+        Ok(version) => version,
+        Err(err) => {
+            tracing::error!(
+                event = "update.version_parse_failed",
+                error = %err,
+                "running agent version is not valid SemVer; automatic updates disabled"
+            );
+            return;
+        }
+    };
+    loop {
+        if shutdown.is_shutdown() {
+            break;
+        }
+        perform_update_check(runtime, updater, &current_version).await;
+        if wait_or_shutdown(&mut shutdown, interval).await {
+            break;
+        }
+    }
+}
+
+async fn perform_update_check(
+    runtime: &AgentRuntime,
+    updater: &UpdateClient,
+    current_version: &Version,
+) {
+    let state_dir = runtime.config.state_dir();
+    let report = updater.check_and_stage(current_version, &state_dir).await;
+    if let Some(err) = &report.error {
+        tracing::warn!(
+            event = "update.check_failed",
+            source = %report.source,
+            current_version = %report.current_version,
+            latest_version = ?report.latest_version,
+            error = %err,
+            "update check failed; heartbeat/sync continue"
+        );
+    }
+    if !report.update_available {
+        return;
+    }
+    let Some(staged_path) = report.staged_path.as_deref() else {
+        return;
+    };
+
+    #[cfg(windows)]
+    {
+        let Some(restarter) = runtime.restarter.as_ref() else {
+            tracing::warn!(
+                event = "update.restarter_missing",
+                staged_path = %staged_path,
+                "update staged but no service restarter is configured; leaving running version untouched"
+            );
+            return;
+        };
+        let current_exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                tracing::error!(
+                    event = "update.current_exe_unavailable",
+                    error = %err,
+                    staged_path = %staged_path,
+                    "cannot locate current executable for update apply; heartbeat/sync continue"
+                );
+                return;
+            }
+        };
+        match ggclient_updater::apply_staged_update(
+            std::path::Path::new(staged_path),
+            &current_exe,
+            current_version,
+            restarter.as_ref(),
+        )
+        .await
+        {
+            Ok(_) => tracing::info!(
+                event = "update.applied",
+                latest_version = ?report.latest_version,
+                staged_path = %staged_path,
+                "update swapped into place and agent service restart requested"
+            ),
+            Err(err) => tracing::error!(
+                event = "update.apply_failed",
+                error = %err,
+                latest_version = ?report.latest_version,
+                staged_path = %staged_path,
+                "automatic update apply failed; heartbeat/sync continue"
+            ),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &runtime.restarter;
+        tracing::info!(
+            event = "update.restart_windows_only",
+            source = %report.source,
+            latest_version = ?report.latest_version,
+            staged_path = %staged_path,
+            "update staged; swap/restart is Windows-only and was skipped on this platform"
+        );
+    }
+}
+
+/// Runs heartbeat, sync and update loops concurrently until shutdown is
+/// requested. The update loop is isolated: its failures never cancel the
+/// heartbeat/sync loops.
 pub async fn run_agent(runtime: AgentRuntime, shutdown: ShutdownSignal) {
     let heartbeat_runtime = runtime.clone();
-    let sync_runtime = runtime;
+    let sync_runtime = runtime.clone();
+    let update_runtime = runtime;
     tokio::join!(
         run_heartbeat_loop(&heartbeat_runtime, shutdown.clone()),
-        run_sync_loop(&sync_runtime, shutdown)
+        run_sync_loop(&sync_runtime, shutdown.clone()),
+        run_update_loop(&update_runtime, shutdown)
     );
 }

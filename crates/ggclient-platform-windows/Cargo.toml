@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 gethostname = "0.5"
 ggclient-agent-storage = { path = "../ggclient-agent-storage" }
+ggclient-updater = { path = "../ggclient-updater" }
+async-trait.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -25,4 +27,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
 ] }
 windows-service = "0.7"
+tokio.workspace = true
+
+[dev-dependencies]
 tokio.workspace = true

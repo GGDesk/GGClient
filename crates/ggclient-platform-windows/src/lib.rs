@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 pub mod acl;
 pub mod hardware;
 pub mod protector;
+pub mod restart;
 
 #[cfg(windows)]
 pub mod instance;
@@ -20,6 +21,10 @@ pub mod service;
 pub use acl::{harden_directory_acl, AclError};
 pub use hardware::hardware_info;
 pub use protector::DpapiProtector;
+pub use restart::{
+    parse_sc_query_state, restart_agent_service, run_restart_helper, PlatformServiceRestarter,
+    RESTART_POLL_INTERVAL, RESTART_STOP_TIMEOUT, SC_STATE_RUNNING, SC_STATE_STOPPED,
+};
 
 #[cfg(windows)]
 pub use instance::WindowsInstanceGuard;

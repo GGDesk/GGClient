@@ -1,5 +1,7 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+use ggclient_updater::{validate_repo, validate_update_url, UpdateSource};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -10,11 +12,21 @@ pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\ggclient-agent";
 pub const ENV_API_BASE_URL: &str = "GGDESK_API_BASE_URL";
 pub const ENV_STATE_DIR: &str = "GGDESK_STATE_DIR";
 pub const ENV_CONFIG_PATH: &str = "GGDESK_CONFIG";
+pub const ENV_AUTO_UPDATE: &str = "GGCLIENT_AUTO_UPDATE";
+pub const ENV_UPDATE_INTERVAL_S: &str = "GGCLIENT_UPDATE_INTERVAL_S";
+pub const ENV_UPDATE_URL: &str = "GGCLIENT_UPDATE_URL";
+pub const ENV_UPDATE_REPO: &str = "GGCLIENT_UPDATE_REPO";
+pub const ENV_GITHUB_TOKEN: &str = "GGCLIENT_GITHUB_TOKEN";
+pub const DEFAULT_UPDATE_INTERVAL_S: u64 = 86_400;
+pub const MIN_UPDATE_INTERVAL_S: u64 = 3_600;
+pub const INITIAL_UPDATE_DELAY_S: u64 = 60;
 
 /// Non-secret agent configuration loaded from `agent.toml` plus environment
-/// overrides (`GGDESK_API_BASE_URL`, `GGDESK_STATE_DIR`). Secrets are never
-/// part of this structure.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// overrides (`GGDESK_API_BASE_URL`, `GGDESK_STATE_DIR`, and `GGCLIENT_*`
+/// update settings). Secrets are never part of this structure; the GitHub
+/// update token is supplied only through `GGCLIENT_GITHUB_TOKEN` and is
+/// redacted from `Debug` output along with update URL/repository values.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub api_base_url: String,
@@ -29,6 +41,48 @@ pub struct Config {
     pub pipe_name: Option<String>,
     pub kiosk_sid: Option<String>,
     pub kiosk_exe: Option<String>,
+    pub auto_update: bool,
+    pub update_interval_s: u64,
+    pub update_url: Option<String>,
+    pub update_repo: Option<String>,
+    #[serde(skip)]
+    pub github_token: Option<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("api_base_url", &self.api_base_url)
+            .field("state_dir", &self.state_dir)
+            .field("heartbeat_interval_s", &self.heartbeat_interval_s)
+            .field("sync_interval_s", &self.sync_interval_s)
+            .field("min_backoff_s", &self.min_backoff_s)
+            .field("max_backoff_s", &self.max_backoff_s)
+            .field(
+                "credential_invalid_backoff_s",
+                &self.credential_invalid_backoff_s,
+            )
+            .field("jitter_fraction", &self.jitter_fraction)
+            .field("log_max_files", &self.log_max_files)
+            .field("pipe_name", &self.pipe_name)
+            .field("kiosk_sid", &self.kiosk_sid)
+            .field("kiosk_exe", &self.kiosk_exe)
+            .field("auto_update", &self.auto_update)
+            .field("update_interval_s", &self.update_interval_s)
+            .field(
+                "update_url",
+                &self.update_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "update_repo",
+                &self.update_repo.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "github_token",
+                &self.github_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -46,6 +100,11 @@ impl Default for Config {
             pipe_name: None,
             kiosk_sid: None,
             kiosk_exe: None,
+            auto_update: true,
+            update_interval_s: DEFAULT_UPDATE_INTERVAL_S,
+            update_url: None,
+            update_repo: None,
+            github_token: None,
         }
     }
 }
@@ -121,6 +180,46 @@ impl Config {
                 config.state_dir = Some(PathBuf::from(value));
             }
         }
+        if let Some(value) = env(ENV_AUTO_UPDATE) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                config.auto_update = parse_bool_env(ENV_AUTO_UPDATE, trimmed)?;
+            }
+        }
+        if let Some(value) = env(ENV_UPDATE_INTERVAL_S) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                config.update_interval_s = trimmed.parse::<u64>().map_err(|_| {
+                    CoreError::Config(format!(
+                        "{ENV_UPDATE_INTERVAL_S} must be an integer number of seconds"
+                    ))
+                })?;
+            }
+        }
+        if let Some(value) = env(ENV_UPDATE_URL) {
+            let trimmed = value.trim();
+            config.update_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(value) = env(ENV_UPDATE_REPO) {
+            let trimmed = value.trim();
+            config.update_repo = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(value) = env(ENV_GITHUB_TOKEN) {
+            let trimmed = value.trim();
+            config.github_token = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
         config.normalize_and_validate()?;
         Ok(config)
     }
@@ -133,9 +232,22 @@ impl Config {
             .map_err(|err| CoreError::Config(format!("invalid agent.toml: {err}")))
     }
 
-    /// Normalizes the API base URL and validates every field.
+    /// Normalizes the API base URL and update settings, clamps the update
+    /// interval to at least 3600 seconds, and validates every field.
     pub fn normalize_and_validate(&mut self) -> Result<(), CoreError> {
         self.api_base_url = self.api_base_url.trim().trim_end_matches('/').to_string();
+        if self.update_interval_s < MIN_UPDATE_INTERVAL_S {
+            self.update_interval_s = MIN_UPDATE_INTERVAL_S;
+        }
+        if let Some(url) = &self.update_url {
+            self.update_url = Some(url.trim().to_string());
+        }
+        if let Some(repo) = &self.update_repo {
+            self.update_repo = Some(repo.trim().to_string());
+        }
+        if let Some(token) = &self.github_token {
+            self.github_token = Some(token.trim().to_string());
+        }
         self.validate()
     }
 
@@ -238,6 +350,39 @@ impl Config {
                 return Err(CoreError::Config("state_dir must not be empty".into()));
             }
         }
+        if let Some(url) = &self.update_url {
+            if url.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "update_url must not be empty when set".into(),
+                ));
+            }
+            validate_update_url(url)
+                .map_err(|err| CoreError::Config(format!("update_url is invalid: {err}")))?;
+        }
+        if let Some(repo) = &self.update_repo {
+            if repo.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "update_repo must not be empty when set".into(),
+                ));
+            }
+            validate_repo(repo)
+                .map_err(|err| CoreError::Config(format!("update_repo is invalid: {err}")))?;
+        }
+        if let Some(token) = &self.github_token {
+            if token.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "github_token must not be empty when set".into(),
+                ));
+            }
+            if token
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+            {
+                return Err(CoreError::Config(
+                    "github_token must not contain whitespace or control characters".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -273,6 +418,23 @@ impl Config {
         std::time::Duration::from_secs(self.credential_invalid_backoff_s)
     }
 
+    pub fn update_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.update_interval_s)
+    }
+
+    /// Builds the update source selected by configuration: custom manifest URL
+    /// when set, otherwise GitHub Releases (stable channel) with optional repo
+    /// override and bearer token.
+    pub fn update_source(&self) -> Result<UpdateSource, CoreError> {
+        if let Some(url) = &self.update_url {
+            UpdateSource::custom(url)
+                .map_err(|err| CoreError::Config(format!("update_url is invalid: {err}")))
+        } else {
+            UpdateSource::github(self.update_repo.as_deref(), self.github_token.as_deref())
+                .map_err(|err| CoreError::Config(format!("update_repo is invalid: {err}")))
+        }
+    }
+
     /// Convenience constructor for tests and dev consoles.
     pub fn minimal(api_base_url: &str, state_dir: PathBuf) -> Result<Self, CoreError> {
         let mut config = Self {
@@ -282,5 +444,13 @@ impl Config {
         };
         config.normalize_and_validate()?;
         Ok(config)
+    }
+}
+
+fn parse_bool_env(name: &str, value: &str) -> Result<bool, CoreError> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(CoreError::Config(format!("{name} must be true or false"))),
     }
 }

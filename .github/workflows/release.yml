@@ -1,0 +1,53 @@
+name: Release Windows Agent
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (for example v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish GGClient Agent release
+    runs-on: windows-latest
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build agent release binary
+        run: cargo build --release -p ggclient-agent
+
+      - name: Generate SHA-256 checksum file
+        shell: pwsh
+        run: |
+          $exe = "target\release\ggclient-agent.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLowerInvariant()
+          "$hash  ggclient-agent.exe" | Set-Content -Encoding ascii -Path "target\release\ggclient-agent.exe.sha256"
+          Get-Content "target\release\ggclient-agent.exe.sha256"
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          files: |
+            target/release/ggclient-agent.exe
+            target/release/ggclient-agent.exe.sha256
+          generate_release_notes: true
+          fail_on_unmatched_files: true

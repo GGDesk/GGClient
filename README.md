@@ -1,30 +1,41 @@
-# GGClient Agent (Phase 1)
+# GGClient Agent (Phase 1 + auto-update)
 
-Rust Windows service / console agent for GGDesk client PCs. Phase 1 covers the
-agent foundation only: device provisioning with protected credential storage,
-heartbeating with backoff, `/device/me` state sync, the execute-once command
-pipeline and local authenticated IPC. Game launching, the kiosk UI, staff
-access, offline enforcement and installers are later phases.
+Rust Windows service / console agent for GGDesk client PCs (workspace version
+`0.2.0`). Phase 1 covers the agent foundation: device provisioning with
+protected credential storage, heartbeating with backoff, `/device/me` state
+sync, the execute-once command pipeline and local authenticated IPC. The
+auto-update follow-up adds portable update checking/staging/swap core, an
+isolated agent update loop, Windows service restart orchestration and a tagged
+GitHub release workflow. Game launching, the kiosk UI/Tauri updater, staff
+access, offline enforcement, code signing and installers are later phases.
 
 ## Workspace layout
 
 ```text
 GGClient/
-├── Cargo.toml / Cargo.lock        workspace (Rust stable, edition 2021)
-├── apps/ggclient-agent/           binary: service/console host, provision, status, install
+├── Cargo.toml / Cargo.lock        workspace (Rust stable, edition 2021, version 0.2.0)
+├── apps/ggclient-agent/           binary: service/console host, provision, status, update-check, install
 ├── crates/
 │   ├── ggclient-api/              typed /api/v1/device client (reqwest + rustls)
-│   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, IPC handler
+│   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, IPC handler, update loop
 │   ├── ggclient-agent-storage/    SQLite WAL state, migrations, token file, corruption recovery
+│   ├── ggclient-updater/          portable auto-update core: manifests, GitHub releases, SemVer, HTTPS policy, bounded download + SHA-256, staging, swap/rollback, restart orchestration
 │   ├── ggclient-ipc/              framing, dispatch, Unix dev socket, Windows named-pipe server
-│   └── ggclient-platform-windows/ DPAPI, state-dir ACL hardening, SCM service host, global mutex, hardware info
-├── .github/workflows/windows.yml  Windows CI (fmt, clippy, test, release build)
+│   └── ggclient-platform-windows/ DPAPI, state-dir ACL hardening, SCM service host, Windows restart helper, global mutex, hardware info
+├── .github/workflows/windows.yml  existing Windows CI (fmt, clippy, test, release build; unchanged)
+├── .github/workflows/release.yml  tagged/manual Windows release build + SHA-256 asset + GitHub release
 └── docs/                          binding specification (read-only)
 ```
 
 Portable crates build and are tested on Linux. Windows-only code is isolated
 behind `cfg(windows)` and traits. `ggclient-agent-core` does not depend on
 `ggclient-platform-windows`; the binary wires the platform pieces in.
+`ggclient-updater` was added as its own portable crate (not folded into
+`ggclient-agent-core`) to isolate network, checksum, staging, swap/rollback and
+restart-orchestration logic and keep agent-core's dependency surface clean. It
+uses only existing workspace dependencies (`reqwest`/rustls, `sha2`, `hex`,
+`serde`, `url`, `tokio` with the `fs` feature added, `tracing`,
+`async-trait`); no new third-party dependency was added.
 
 ## Prerequisites
 
@@ -51,6 +62,14 @@ also run with `cargo check` and `cargo clippy --target x86_64-pc-windows-gnu`;
 linking/running the `.exe` was not completed on this Linux host. See
 [Windows-only behavior not yet verified](#windows-only-behavior-not-yet-verified).
 
+The release workflow (`.github/workflows/release.yml`) builds on
+`windows-latest` for tag pushes matching `v*.*.*` or manual
+`workflow_dispatch` runs with a `tag` input, generates
+`ggclient-agent.exe.sha256`, and publishes the executable and checksum asset
+with `softprops/action-gh-release@v2`. Agents and tags/commits are created by
+Dr. Eggbot, not by this workspace; the existing `windows.yml` workflow is
+untouched.
+
 ## Configuration
 
 The binary looks for configuration in this order:
@@ -62,7 +81,8 @@ The binary looks for configuration in this order:
    supplied by the file or environment).
 
 `agent.toml` is strict: unknown fields are rejected. Environment variables
-`GGDESK_API_BASE_URL` and `GGDESK_STATE_DIR` override the file.
+`GGDESK_API_BASE_URL` and `GGDESK_STATE_DIR` override the file; update
+settings can also be overridden with the `GGCLIENT_*` variables below.
 
 ```toml
 api_base_url = "https://ggdesk.example.com" # or ".../api/v1"; http/https, no query/fragment/credentials
@@ -74,6 +94,10 @@ max_backoff_s = 60
 credential_invalid_backoff_s = 300
 jitter_fraction = 0.2
 log_max_files = 7
+auto_update = true                           # default true
+update_interval_s = 86400                    # default 24 h; clamped to >= 3600 when normalized
+# update_url = "https://updates.example.com/ggclient/manifest.json" # custom manifest overrides GitHub
+# update_repo = "GGDesk/GGClient"            # GitHub owner/repo override (default shown)
 # pipe_name = '\\.\pipe\ggclient-agent'      # Windows named pipe (default shown)
 # kiosk_sid = 'S-1-5-21-...'                 # optional SID granted access to the pipe
 # kiosk_exe = 'C:\Program Files\GGClient\ggclient-kiosk.exe' # optional expected pipe client
@@ -82,8 +106,27 @@ log_max_files = 7
 Validation ranges: heartbeat/sync 1–3600 s, backoff 1–3600 s with
 `max_backoff_s >= min_backoff_s`, credential-invalid backoff 1–86400 s,
 `jitter_fraction` 0.0–0.5, `log_max_files` 1–365. `pipe_name` must start with
-`\\.\pipe\`. `api_base_url` defaults to empty so an unconfigured install fails
-clearly.
+`\\.\pipe\`. `update_url` must be HTTPS except localhost development HTTP
+(`localhost`, `127.0.0.1`, `::1`), with no embedded credentials. `update_repo`
+must be `owner/repo` with safe characters. `api_base_url` defaults to empty so
+an unconfigured install fails clearly.
+
+### Auto-update environment variables
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `GGCLIENT_AUTO_UPDATE` | `true` | Enables the periodic update loop. Accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off` (case-insensitive); blank keeps the current/default value; anything else is a hard config error. |
+| `GGCLIENT_UPDATE_INTERVAL_S` | `86400` | Seconds between update checks after the first check. Non-integer values are a hard config error; values below `3600` are clamped to `3600`. |
+| `GGCLIENT_UPDATE_URL` | unset | Custom update manifest URL (takes precedence over GitHub Releases). Must pass the HTTPS/localhost policy; blank unsets it. |
+| `GGCLIENT_UPDATE_REPO` | `GGDesk/GGClient` | GitHub `owner/repo` override for the Releases API. Blank falls back to the default. |
+| `GGCLIENT_GITHUB_TOKEN` | unset | Optional bearer token for GitHub API and asset downloads with a repo override/private repo. Supplied only via environment (never `agent.toml`), must not be blank or contain whitespace/control characters. |
+
+`update_url`, `update_repo` and `github_token` are redacted as `<redacted>` in
+`Config` `Debug` output; `UpdateSource`/`SecretToken` `Debug` output redacts
+them too, and none of these values are logged or included in update-check
+JSON. `GGCLIENT_GITHUB_TOKEN` is not serialized into config. Tests assert the
+token is absent from captured JSON logs and that `github_token` in
+`agent.toml` is rejected as an unknown field.
 
 ## Commands
 
@@ -91,6 +134,7 @@ clearly.
 | --- | --- |
 | `ggclient-agent provision` | Read a device token from stdin, validate it with `GET /device/me`, then persist the encrypted token, snapshot and assignments. Stop the running agent first; the single-instance guard prevents provisioning while it runs. |
 | `ggclient-agent status` | Send IPC `ping` and print the result as pretty JSON. Uses the Unix dev socket on Linux or the named pipe on Windows. |
+| `ggclient-agent update-check` | Check the configured update source (custom manifest or GitHub Releases latest stable), download + SHA-256 verify + stage a newer executable if available, and print exactly one JSON object. Never swaps/applies or restarts; there is no `--apply` flag. Exit code is `0` even when an update is available or a runtime/check error is recorded in `error`; nonzero only for hard configuration/startup errors. |
 | `ggclient-agent run` (alias `console`) | Run the agent in the foreground (Ctrl-C to stop). On Linux this is the development mode (Unix socket + `dev-secret-file` protector). |
 | `ggclient-agent service` | Windows Service entry point (SCM dispatcher). On Linux returns an explicit unsupported error. |
 | `ggclient-agent install` (alias `--install`) | Register the `GGClientAgent` Windows service (elevated). |
@@ -158,9 +202,21 @@ state-dir/
 │                             gated dev-secret-file ciphertext on Linux only
 ├── agent.lock                Single-instance lock file (Linux dev only; Windows uses Global\GGClient.Agent)
 ├── agent.sock                Unix IPC socket (Linux dev only; removed on clean shutdown)
-└── logs/
-    └── agent.YYYY-MM-DD.jsonl Rolling structured JSON logs (daily rotation, max_log_files retained)
+├── logs/
+│   ├── agent.YYYY-MM-DD.jsonl Rolling structured JSON logs (daily rotation, max_log_files retained)
+│   └── update-restart.jsonl  Windows detached restart helper structured JSONL (created during update apply)
+└── updates/
+    └── <version>/
+        ├── ggclient-agent.new.exe.part   In-progress download (removed on failure or successful verification)
+        └── ggclient-agent.new.exe        SHA-256-verified staged executable; trusted as ready only after verification
 ```
+
+The update executable lives at
+`<state_dir>/updates/<version>/ggclient-agent.new.exe` and is never exposed as
+`staged_path` until the SHA-256 matches. During a Windows apply, the running
+executable in its install directory is renamed to
+`ggclient-agent.old-<current_version>` and the staged executable is renamed
+into place; the backup is restored on swap or restart failure.
 
 `agent.db` stores the provisioning record, PC snapshot, game assignments,
 commands, ack outbox, `api_state` backoff counters, the local `journal` (audit
@@ -283,6 +339,223 @@ fail with `state-directory ACL hardening failed ...`; `provision` exits
 nonzero, Windows `service` mode refuses to start, and in contrast
 `ggclient-agent.exe run` logs the error loudly and continues.
 
+## Auto-update and GitHub releases
+
+### Sources and selection
+
+- **Custom manifest** (highest precedence): when `GGCLIENT_UPDATE_URL` (or
+  `update_url` in `agent.toml`) is set, the updater `GET`s that URL and expects
+  JSON `{"version":"x.y.z","exe_url":"https://.../ggclient-agent.exe","sha256":"<64 hex>"}`.
+  `version` is strict SemVer, `exe_url` must pass the HTTPS/localhost policy,
+  and `sha256` is normalized to 64 lowercase hex characters. The GitHub token
+  is not sent to custom manifest or custom executable endpoints.
+- **GitHub Releases latest stable** (default): `GET
+  https://api.github.com/repos/GGDesk/GGClient/releases/latest` with
+  `Accept: application/vnd.github+json` and
+  `X-GitHub-Api-Version: 2022-11-28`, or the repository selected by
+  `GGCLIENT_UPDATE_REPO=owner/repo`. Version comes from `tag_name` with one
+  leading `v` stripped. Drafts, prerelease-flagged releases and prerelease tag
+  versions are ignored (stable channel only).
+- **Asset selection**: only the exact assets `ggclient-agent.exe` and its
+  sibling `ggclient-agent.exe.sha256` are used. The checksum asset must contain
+  a line of the form `<64 hex>  ggclient-agent.exe`. If the executable asset,
+  checksum asset, acceptable URL, or valid checksum entry is missing, the
+  release is ignored as no update (logged as `update.ignored`); nothing is
+  downloaded or staged. GitHub asset API downloads request
+  `Accept: application/octet-stream`.
+- **Version comparison**: strict `major.minor.patch[-prerelease]` SemVer 2.0
+  precedence (numeric vs alphanumeric prerelease identifiers, prerelease <
+  release, build metadata ignored for precedence). Equal or older versions
+  (including older releases) never update; only `latest > current` yields
+  `update_available: true`.
+
+### Security, limits and failure behavior
+
+- **HTTPS only**, except development HTTP on `localhost`, `127.0.0.1` or
+  `::1`. Embedded credentials in update URLs are rejected. Redirects are
+  followed (up to 5) only when each redirect target passes the same HTTPS or
+  localhost policy.
+- **Mandatory SHA-256 before staging**: every download is streamed to
+  `<state_dir>/updates/<version>/ggclient-agent.new.exe.part` while hashing.
+  The file is renamed to `ggclient-agent.new.exe` only when the computed digest
+  matches the manifest checksum or sibling `.sha256` asset. Mismatch logs
+  `update.checksum_mismatch` and removes the partial/staged file; `staged_path`
+  stays `null` and `update_available` is reported but not ready.
+- **100 MB cap**: `Content-Length` above 104,857,600 bytes is rejected before
+  reading, and the streaming loop also enforces the cap per chunk (including
+  chunked responses without `Content-Length`) and deletes the partial file on
+  overflow. The cap is compile-time `MAX_DOWNLOAD_BYTES` in production; the
+  smaller test-only limit exists just for Linux unit tests.
+- **Failure isolation**: network, HTTP status, invalid JSON, invalid SemVer,
+  oversize download, checksum mismatch and filesystem errors are logged as
+  structured events (`update.check_failed`, `update.ignored`,
+  `update.stage_failed`, etc.) and recorded in the `error` field. They never
+  replace or modify the running executable.
+- **Token hygiene**: `GGCLIENT_GITHUB_TOKEN` is sent as
+  `Authorization: Bearer <token>` only on GitHub API and API asset download
+  requests (never custom manifest URLs). It is never logged, never written to
+  config, never placed in URLs, and redacted in `Debug`; `UpdateSource` `Debug`
+  also redacts the repo and manifest URL. The token check applies to the
+  release API request, the `.sha256` asset request and the executable asset
+  request.
+
+### Staging, swap, rollback and Windows restart
+
+- The portable updater crate (`ggclient-updater`) exposes `UpdateClient`,
+  `swap_exe`, `rollback_swap`, `apply_staged_update` and the
+  `ServiceRestarter` trait. `swap_exe` renames the current executable to
+  `ggclient-agent.old-<current_version>` in the same directory, then renames
+  the verified staged executable into place. If the second rename fails, the
+  original executable is renamed back; the portable behavior is unit-tested on
+  Linux with temp files.
+- **Windows restart**: on Windows the update loop calls
+  `apply_staged_update`, which swaps the executable and hands restart
+  ownership to a detached helper (`ggclient-agent.exe __restart-helper`, a
+  hidden internal subcommand with `CREATE_NEW_PROCESS_GROUP |
+  CREATE_NO_WINDOW`). The handoff is needed because the service process cannot
+  make SCM report `STOPPED` while its own task is awaiting `sc query`. The
+  helper runs `sc.exe stop GGClientAgent`, polls `sc.exe query GGClientAgent`
+  (`STATE : 1 STOPPED`) up to a bounded 30-second timeout at 500 ms intervals,
+  then runs `sc.exe start GGClientAgent`.
+- **Restart failure rollback**: if `sc start` fails while the service is
+  stopped, the helper restores the previous executable (`rollback_swap`: new
+  binary back to the staged path when possible, old
+  `ggclient-agent.old-<current>` renamed back into place) and tries
+  `sc.exe start` again. It appends loud `error`-level structured JSON records
+  to `<state_dir>/logs/update-restart.jsonl` (`update.restart_helper_start_failed`,
+  `update.rolled_back`, `update.rollback_restart_failed`,
+  `update.rollback_failed`). A handoff spawn failure rolls back in-process and
+  logs `update.restart_handoff_failed`/`update.rolled_back`. For unit tests and
+  the portable path, `apply_staged_update` also rolls back and retries the
+  restarter in-process when the restarter reports an error.
+- **Non-Windows**: `PlatformServiceRestarter` logs `update.restart_windows_only`;
+  the agent update loop stages the verified executable and logs
+  `update.restart_windows_only` without swapping or restarting, so Linux dev
+  binaries are not replaced. The hidden `__restart-helper` returns an explicit
+  Windows-only error on non-Windows hosts.
+
+### Periodic update loop
+
+- Runs as a third isolated loop alongside heartbeat and sync (`run_agent`).
+- When `auto_update` is true, the first check runs after roughly 60 seconds
+  with the configured symmetric jitter (default ±20% of 60 s, i.e. about
+  48–72 s), then every `update_interval_s` (default 86,400 s; minimum
+  3,600 s). Shutdown interrupts both waits promptly.
+- A failed check/stage/apply is swallowed after structured logging and never
+  cancels or delays the heartbeat or sync loops. When `auto_update` is false,
+  the loop logs `update.disabled` and returns without checking.
+- On Windows a successful swap/restart handoff logs `update.applied` and the
+  service restarts into the new executable. On non-Windows only staging and
+  the Windows-only log occur.
+
+### `update-check` JSON contract
+
+`ggclient-agent update-check` loads config, initializes the state dir/log,
+runs only check + verified staging (never swap/restart), and prints exactly one
+JSON object with these six keys:
+
+```json
+{
+  "current_version": "0.2.0",
+  "latest_version": "0.3.0",
+  "update_available": true,
+  "source": "custom_manifest",
+  "staged_path": ".../state/updates/0.3.0/ggclient-agent.new.exe",
+  "error": null
+}
+```
+
+`latest_version`, `staged_path` and `error` are `null` when absent; `source`
+is `custom_manifest` or `github_release`. Runtime/source failures appear in
+`error` while the process still exits `0`; hard configuration/validation
+errors exit nonzero. No `--apply` flag exists and extra arguments are rejected.
+
+### Private repository tokens
+
+For a private fork or private GitHub release assets, set
+`GGCLIENT_GITHUB_TOKEN` in the service/process environment to a token with
+read access to repository contents/releases (fine-grained `Contents: read` or
+equivalent classic `repo` scope). The token is used as `Authorization: Bearer
+<token>` for the GitHub release API request and for asset downloads (asset
+`Accept: application/octet-stream`); without a token, public repositories work
+subject to unauthenticated GitHub rate limits and private repositories return
+HTTP errors reported in `error`. Never put the token in `agent.toml`, URLs,
+command-line arguments or logs; `GGCLIENT_UPDATE_REPO` selects the fork/repo
+without being logged or placed in output.
+
+### Release workflow
+
+`.github/workflows/release.yml` (new; `.github/workflows/windows.yml` untouched)
+triggers on tags `v*.*.*` and `workflow_dispatch` with a required `tag` input.
+It uses `windows-latest`, `permissions: contents: write`, checks out the tag,
+installs stable Rust, builds `cargo build --release -p ggclient-agent`,
+generates `target/release/ggclient-agent.exe.sha256` with PowerShell
+`Get-FileHash -Algorithm SHA256` in `"<hex>  ggclient-agent.exe"` format, and
+publishes `ggclient-agent.exe` plus the checksum asset via
+`softprops/action-gh-release@v2` with `generate_release_notes: true` and
+`fail_on_unmatched_files: true`. No commits, pushes or tags are made from this
+workspace; Dr. Eggbot verifies, bumps/tags and pushes.
+
+### Manual Windows verification steps
+
+Run these in elevated PowerShell on a real Windows test host (all are
+unverified here; see the Windows list below):
+
+```powershell
+# 1. Build and install the service.
+cd C:\path\to\GGClient
+cargo build --release -p ggclient-agent
+$exe = (Resolve-Path .\target\release\ggclient-agent.exe).Path
+& $exe install
+Start-Service GGClientAgent
+
+# 2. Create a staged fake release using a custom manifest, either served over
+#    HTTPS or localhost HTTP for development. Use a higher version such as
+#    0.2.1 with a copy of the built exe and its real SHA-256:
+$new = "C:\temp\ggclient-agent-0.2.1.exe"
+Copy-Item $exe $new
+$hash = (Get-FileHash -Algorithm SHA256 $new).Hash.ToLowerInvariant()
+# Serve manifest.json + the exe from an HTTPS origin (localhost HTTP is
+# allowed only for development), e.g.:
+# {"version":"0.2.1","exe_url":"https://host/ggclient-agent-0.2.1.exe","sha256":"<hash>"}
+$env:GGDESK_API_BASE_URL = 'https://ggdesk.example.test/api/v1'
+$env:GGCLIENT_UPDATE_URL = 'https://host/manifest.json'
+# Verify staging and the one-object JSON report (exit 0; no swap):
+& $exe update-check
+
+# 3. Or test GitHub Releases on a fork: push/publish a stable tag v0.2.1 with
+#    ggclient-agent.exe and ggclient-agent.exe.sha256 assets, then set:
+$env:GGCLIENT_UPDATE_REPO = 'your-fork/GGClient'
+# Private fork only: $env:GGCLIENT_GITHUB_TOKEN = '<read token>'
+# Remove GGCLIENT_UPDATE_URL so GitHub Releases is selected; run update-check.
+
+# 4. Automatic service update/restart: config/env visible to the service must
+#    enable auto_update (default true) and point at the fake release. Leave
+#    update_interval_s at 3600+; wait for the ~60 s first check. Expect
+#    logs\agent.*.jsonl events update.swapped, update.restart_helper_spawned,
+#    update.applied, logs\update-restart.jsonl update.restart_completed, and
+#    the service running the new executable (check Get-Service, file hash/version).
+
+# 5. Rollback behavior check: after confirming the service is running and the
+#    release is staged, set the service disabled before the first/next check
+#    so the post-swap sc start must fail, then allow the check/apply:
+sc.exe config GGClientAgent start= disabled
+# Wait for auto update. Expect update.restart_helper_start_failed,
+# update.rolled_back, update.rollback_restart_failed in
+# logs\update-restart.jsonl; ggclient-agent.exe restored to the previous
+# build and ggclient-agent.old-0.2.0 removed. Re-enable and start:
+sc.exe config GGClientAgent start= auto
+Start-Service GGClientAgent
+```
+
+### Deferred / out of scope
+
+- **Code signing is deferred**: the release executable is unsigned (no
+  Authenticode/SmartScreen signing); add signing to release.yml in a future
+  task. Agents still verify release assets by SHA-256 from the release/manifest.
+- No kiosk/Tauri updater, downgrade installs, API/Panel/Landing changes, or
+  automatic rollback of config/state. Out of scope here.
+
 ## Phase 1 behavior
 
 ### Heartbeat and backoff
@@ -359,6 +632,15 @@ and the next cycle retries from persisted state.
   schema migrations via `PRAGMA user_version` (v1 matches `docs/LOCAL_STATE.md`).
 - API base URL validation rejects embedded credentials, query strings,
   fragments and paths other than empty/`/api/v1`.
+- Update traffic is HTTPS-only except localhost dev HTTP, rejects embedded URL
+  credentials, refuses redirects off HTTPS, caps streaming downloads at
+  100 MB, and requires SHA-256 verification before a staged file is considered
+  ready. `GGCLIENT_GITHUB_TOKEN` is sent only as a bearer header on GitHub API
+  and asset requests, never in URLs/config/logs/Debug or update-check output.
+- Running executables are left untouched on every check/stage failure; swap
+  and Windows restart failures trigger portable rollback to the previous
+  executable and attempt to restart the previous version with loud structured
+  logs.
 
 ## Known limitations / Phase 1 deviations
 
@@ -371,13 +653,25 @@ and the next cycle retries from persisted state.
   cross-checked for `x86_64-pc-windows-gnu` only. The actual `icacls` result,
   inherited `device-token.dpapi` ACL, and standard-user access denial remain
   on the manual Windows verification list above.
+- **Windows auto-update apply/swap/restart/rollback is implemented and
+  cross-checked but not yet exercised on a real Windows host.** Portable
+  manifest/GitHub parsing, SemVer, HTTPS policy, download/checksum/limit,
+  staging, swap/rollback and update-loop isolation are tested on Linux; the
+  Windows `sc.exe` stop/poll/start, detached `__restart-helper` spawn, running
+  executable rename, service restart and rollback behavior remain on the manual
+  Windows verification list above and in the unverified list below.
+- **Update executable code signing is deferred.** The release workflow does not
+  Authenticode-sign `ggclient-agent.exe`; release integrity comes from the
+  GitHub release `.sha256` asset verified by the agent. Downgrade installs are
+  not implemented (only `latest > current` SemVer updates).
 - **`status` prints `ping` only.** `get_status` is implemented on the IPC
   protocol/handler and covered by tests, but the CLI `status` subcommand
   deliberately prints the `ping` result as required by the Phase 1 task.
 - **`sync_games` is the only executable command.** It updates cached
   assignments from `/device/me`; it does not launch, install or monitor games.
-- **No game launch/monitoring, kiosk UI/Tauri, staff access, offline
-  enforcement, Shell Launcher configuration, MSI/MSIX packaging or installer.**
+- **No game launch/monitoring, kiosk UI/Tauri update flow, staff access,
+  offline enforcement, Shell Launcher configuration, MSI/MSIX packaging or
+  installer.**
 - **No API changes, no .NET/C#/Electron artifacts.** `GGDesk/API`,
   `GGDesk/Panel` and `reference/` were not modified by this work.
 - **Optional live smoke against the Python API + pgserver was not run** in
@@ -420,20 +714,38 @@ not verified until a Windows run/CI confirms it:
    fail-fast/warn-continue behavior, and standard-user access denial. Linux
    tests cover only the portable SID bytes, ACE list selection, and failure
    policy.
+8. Windows auto-update apply path: renaming the running service executable to
+   `ggclient-agent.old-<version>`, renaming the verified staged executable into
+   place, spawning the detached `__restart-helper` with Windows creation flags,
+   `sc.exe stop GGClientAgent`, bounded `sc.exe query` polling for
+   `STATE : 1 STOPPED`, `sc.exe start GGClientAgent`, rollback to the previous
+   executable when start fails, restarting the previous version, and the JSONL
+   `logs/update-restart.jsonl` evidence. Linux tests cover portable swap,
+   rollback, handoff-failure rollback, `sc query` state parsing, and the
+   non-Windows Windows-only logs only; no `sc.exe` or service restart ran here.
+9. Windows release workflow (`.github/workflows/release.yml`): tag push /
+   `workflow_dispatch` checkout at tag, `windows-latest` release build,
+   PowerShell SHA-256 file generation, and `softprops/action-gh-release@v2`
+   publication with `contents: write`. It has not run because no commit/tag
+   was pushed by this workspace task.
 
-## Verification performed on Linux (Phase 1 + ACL follow-up)
+## Verification performed on Linux (Phase 1 + ACL + auto-update follow-up)
 
 - `cargo fmt --all -- --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean.
-- `cargo test --workspace` — 53 tests passed:
-  - `ggclient-agent` binary: 3 (ACL failure policy: provision/service
-    fail-fast, console warn-continue; state-dir error propagation tests).
-  - `ggclient-agent-core`: 21 (config/Toml/env validation, dev single-instance
-    lock, heartbeat cadence/jitter/backoff/Retry-After/401, provisioning and
-    no-plaintext-token, IPC handler ping/get_status, allowlist, command
-    execute-once, ack retry/404/401, sync + ack retry across simulated restart
-    without re-execution, sync 401 snapshot retention/recovery, network
-    failure, loops shutdown).
+- `cargo test --workspace` — 73 tests passed (0 failed, 0 ignored):
+  - `ggclient-agent` binary: 4 (ACL failure policy: provision/service
+    fail-fast, console warn-continue; state-dir error propagation; `update-check`
+    one-JSON report shape with stubbed custom manifest + verified staging).
+  - `ggclient-agent-core`: 25 (config/Toml/env validation, update defaults,
+    min-3600 clamp, invalid env hard errors, redacted `Config`/`UpdateSource`
+    `Debug`; dev single-instance lock, heartbeat
+    cadence/jitter/backoff/Retry-After/401, provisioning and no-plaintext-token,
+    IPC handler ping/get_status, allowlist, command execute-once, ack
+    retry/404/401, sync + ack retry across simulated restart without
+    re-execution, sync 401 snapshot retention/recovery, network failure, loops
+    shutdown; initial update delay jitter table, disabled auto-update loop,
+    failed update checks not disturbing heartbeat/sync loops).
   - `ggclient-agent-storage`: 8 (fresh/migration, v0 upgrade, corruption
     move-aside/recreate, snapshot/assignments upsert, execute-once + outbox,
     provisioning ciphertext/fingerprint/plaintext absence, dev protector).
@@ -444,11 +756,34 @@ not verified until a Windows run/CI confirms it:
     validation, Unix socket handshake/round-trip/journal, peer-UID rejection,
     malformed frame error; Unix-only tests are `cfg(unix)` and skipped on
     Windows targets).
-  - `ggclient-platform-windows`: 10 portable tests (hardware info shape,
+  - `ggclient-platform-windows`: 12 portable tests (hardware info shape,
     non-Windows explicit unsupported service install/DPAPI, SID binary
-    encoding/validation, ACE selection/deduplication/inheritance flags, and
-    non-Windows logged no-op ACL hardening).
-- Linux binary smoke test (local stub API, temp state dir):
+    encoding/validation, ACE selection/deduplication/inheritance flags,
+    non-Windows logged no-op ACL hardening, `sc query` state parsing, and
+    non-Windows logged no-op restart).
+  - `ggclient-updater`: 13 (in-test TCP stubs only, no external network:
+    custom manifest parse/validation, GitHub release parse + exact asset
+    selection incl. missing `.sha256` => no update and prerelease/draft
+    ignored, SemVer table incl. prerelease/equal/older and tag `v` stripping,
+    HTTPS enforcement/localhost exception/redirect policy/URL credential and
+    repo validation, mandatory checksum mismatch rejected before staging,
+    over-100 MB rejected by `Content-Length` and streaming cap incl. chunked,
+    bearer token sent on GitHub API + checksum + executable asset requests
+    (`Accept: application/octet-stream`) and absent from logs/Debug/report,
+    custom manifest staging path/no-newer skip, `swap_exe` success and
+    rollback on rename failure, `apply_staged_update` restart-failure rollback
+    and second restart, handoff-failure rollback, exact `UpdateCheckReport`
+    JSON keys/nulls).
+- Linux `update-check` CLI smoke against a localhost stub manifest
+  (version `0.2.1`, real SHA-256, temp state dir): printed one JSON object
+  (`current_version` `0.2.0`, `update_available` true, `source`
+  `custom_manifest`, `staged_path` ending
+  `updates/0.2.1/ggclient-agent.new.exe`, `error` null) with exit code `0`;
+  the staged file held the downloaded bytes and `/manifest.json` +
+  `/exe` received `application/json` + `application/octet-stream` Accept
+  headers. A non-localhost HTTP `GGCLIENT_UPDATE_URL` produced exit code `1`
+  with an `update_url is invalid` config error on stderr and no stdout.
+- Linux binary smoke test (local stub API, temp state dir) from Phase 1:
   `ggclient-agent provision` read the token from stdin and printed the JSON
   summary; `ggclient-agent run` sent `GET /device/me`, `POST
   /device/heartbeat`, executed `sync_games`, and sent `POST .../ack` with
@@ -462,18 +797,25 @@ not verified until a Windows run/CI confirms it:
 - Windows target (cross): `cargo check --workspace --all-targets --target
   x86_64-pc-windows-gnu` and `cargo clippy --workspace --all-targets --target
   x86_64-pc-windows-gnu -- -D warnings` — clean. Native Windows
-  build/test/CI execution and Windows runtime ACL verification remain
-  unverified.
+  build/test/CI execution, Windows runtime ACL verification and Windows
+  auto-update/restart/rollback verification remain unverified.
 
 ## Next steps
 
 1. Push and let `.github/workflows/windows.yml` run on `windows-latest`;
-   resolve any Windows-native runtime failures.
+   resolve any Windows-native runtime failures. Tag a release or run
+   `.github/workflows/release.yml` via `workflow_dispatch` after Dr. Eggbot's
+   version bump/verification to verify the exe + `.sha256` publish path.
 2. Manually verify DPAPI, service install/start/stop/uninstall, named-pipe
    status/DACL, process-path enforcement, global mutex, and the Windows
    state-directory ACL checks above (`icacls`, inherited
    `device-token.dpapi`, standard-user `Access is denied`) on a Windows VM.
-3. Run an integration smoke against the real Python API + pgserver for
+3. Manually verify auto-update on a Windows VM: custom manifest and fork GitHub
+   release staging via `update-check`, automatic service swap + detached
+   `__restart-helper` stop/poll/start, and disabled-service rollback/restart
+   with `logs/update-restart.jsonl` evidence. Add Authenticode code signing to
+   the release workflow in a future task.
+4. Run an integration smoke against the real Python API + pgserver for
    device provisioning/heartbeat/sync/ack.
-4. Phase 2: game launching/monitoring and host-side allowlist work; Phase 3:
+5. Phase 2: game launching/monitoring and host-side allowlist work; Phase 3:
    Tauri kiosk + `launch_game`/session methods; later: offline enforcement.

@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "ggclient-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -368,7 +368,10 @@ dependencies = [
  "ggclient-api",
  "ggclient-ipc",
  "ggclient-platform-windows",
+ "ggclient-updater",
+ "hex",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "tracing-appender",
@@ -378,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "ggclient-agent-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -386,6 +389,7 @@ dependencies = [
  "ggclient-agent-storage",
  "ggclient-api",
  "ggclient-ipc",
+ "ggclient-updater",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -400,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "ggclient-agent-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -415,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "ggclient-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -430,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "ggclient-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -444,17 +448,37 @@ dependencies = [
 
 [[package]]
 name = "ggclient-platform-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "async-trait",
  "gethostname",
  "ggclient-agent-core",
  "ggclient-agent-storage",
+ "ggclient-updater",
  "serde_json",
  "thiserror",
  "tokio",
  "tracing",
  "windows",
  "windows-service",
+]
+
+[[package]]
+name = "ggclient-updater"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

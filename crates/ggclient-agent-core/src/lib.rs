@@ -19,14 +19,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ggclient_agent_storage::StateStore;
 
 pub use agent::{
-    provision, run_agent, run_heartbeat_loop, run_sync_loop, sync_once, try_load_api, AgentRuntime,
-    SyncReport,
+    initial_update_delay, provision, run_agent, run_heartbeat_loop, run_sync_loop, run_update_loop,
+    sync_once, try_load_api, AgentRuntime, SyncReport,
 };
 pub use command::{
     ack_pending_outbox, decide_command, execute_pending_commands, AckReport, CommandDecision,
     ExecutionReport, PHASE1_COMMAND_ALLOWLIST, UNSUPPORTED_COMMAND_ERROR,
 };
-pub use config::{Config, DEFAULT_PIPE_NAME, ENV_API_BASE_URL, ENV_CONFIG_PATH, ENV_STATE_DIR};
+pub use config::{
+    Config, DEFAULT_PIPE_NAME, DEFAULT_UPDATE_INTERVAL_S, ENV_API_BASE_URL, ENV_AUTO_UPDATE,
+    ENV_CONFIG_PATH, ENV_GITHUB_TOKEN, ENV_STATE_DIR, ENV_UPDATE_INTERVAL_S, ENV_UPDATE_REPO,
+    ENV_UPDATE_URL, INITIAL_UPDATE_DELAY_S, MIN_UPDATE_INTERVAL_S,
+};
 pub use error::CoreError;
 pub use heartbeat::{AttemptOutcome, HeartbeatConfig, HeartbeatMachine, HeartbeatStep};
 pub use instance::{DevFileInstanceGuard, InstanceGuard, InstanceLock};

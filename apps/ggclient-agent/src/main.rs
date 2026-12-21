@@ -15,6 +15,7 @@ use ggclient_agent_core::{
 use ggclient_agent_storage::{SecretProtector, StateStore};
 use ggclient_api::HttpDeviceApi;
 use ggclient_ipc::{IpcHandler, JournalSink, ShutdownController, DEFAULT_REQUEST_TIMEOUT};
+use ggclient_updater::{ServiceRestarter, UpdateCheckReport, UpdateClient, Version};
 use serde_json::json;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -33,6 +34,9 @@ USAGE:
                                GET /device/me and store it protected. Stop the
                                running agent before re-provisioning.
   ggclient-agent status        Print the IPC `ping` result as JSON.
+  ggclient-agent update-check  Check the update source, verify/stage a newer
+                               executable if available, and print one JSON
+                               report. Never applies or restarts; no --apply.
   ggclient-agent run           Run in console/dev mode (Ctrl-C to stop).
   ggclient-agent service       Run as the Windows Service (SCM entry point).
   ggclient-agent install       Register the Windows Service (admin; alias --install).
@@ -42,7 +46,9 @@ USAGE:
 CONFIGURATION:
   agent.toml in the working directory (or GGDESK_CONFIG, or
   %ProgramData%\\GGClient\\agent.toml on Windows). Environment overrides:
-  GGDESK_API_BASE_URL, GGDESK_STATE_DIR.
+  GGDESK_API_BASE_URL, GGDESK_STATE_DIR, GGCLIENT_AUTO_UPDATE,
+  GGCLIENT_UPDATE_INTERVAL_S, GGCLIENT_UPDATE_URL, GGCLIENT_UPDATE_REPO,
+  GGCLIENT_GITHUB_TOKEN.
 ";
 
 fn main() {
@@ -56,7 +62,18 @@ fn main() {
 }
 
 fn real_main() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw_args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| arg == "__restart-helper")
+    {
+        return ggclient_platform_windows::run_restart_helper(&raw_args[1..]);
+    }
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     if args.len() > 1 {
         eprintln!("{USAGE}");
         return Err("unexpected extra arguments".to_string());
@@ -68,6 +85,7 @@ fn real_main() -> Result<(), String> {
     match command {
         "provision" => block_on(cmd_provision()),
         "status" => block_on(cmd_status()),
+        "update-check" => block_on(cmd_update_check()),
         "run" | "console" => block_on(cmd_run()),
         "service" => cmd_service(),
         "install" | "--install" => cmd_install(),
@@ -381,6 +399,32 @@ async fn cmd_status() -> Result<(), String> {
     }
 }
 
+async fn update_check_with_config(
+    config: &Config,
+    state_dir: &Path,
+) -> Result<UpdateCheckReport, String> {
+    let source = config.update_source().map_err(|err| err.to_string())?;
+    let client = UpdateClient::new(source).map_err(|err| err.to_string())?;
+    let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|err| format!("invalid running agent version: {err}"))?;
+    Ok(client.check_and_stage(&current_version, state_dir).await)
+}
+
+async fn cmd_update_check() -> Result<(), String> {
+    let config = load_config()?;
+    let state_dir = config.state_dir();
+    let acl_warning = prepare_state_dir(&state_dir, StartupMode::Console)?;
+    let _log_guard = init_logging(&config)?;
+    log_state_dir_prepared(&state_dir, StartupMode::Console, acl_warning.as_ref());
+    let report = update_check_with_config(&config, &state_dir).await?;
+    println!(
+        "{}",
+        serde_json::to_string(&report)
+            .map_err(|err| format!("failed to encode update-check report: {err}"))?
+    );
+    Ok(())
+}
+
 /// Opens the single-instance guard, state store, API client and IPC handler,
 /// then runs heartbeat/sync loops and the IPC server until `stop` resolves or a
 /// loop/server fails. Shared by console mode and the Windows SCM entry point.
@@ -418,6 +462,13 @@ where
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let status = Arc::new(RuntimeStatus::new());
     let hardware_info = ggclient_platform_windows::hardware_info(env!("CARGO_PKG_VERSION"));
+    let update_source = config.update_source().map_err(|err| err.to_string())?;
+    let updater = Arc::new(UpdateClient::new(update_source).map_err(|err| err.to_string())?);
+    let restarter: Arc<dyn ServiceRestarter> = Arc::new(
+        ggclient_platform_windows::PlatformServiceRestarter::with_log_path(
+            state_dir.join("logs").join("update-restart.jsonl"),
+        ),
+    );
     let runtime = AgentRuntime::new(
         config.clone(),
         Arc::clone(&store),
@@ -427,7 +478,8 @@ where
         Arc::new(RandomJitter),
         hardware_info,
         Arc::clone(&status),
-    );
+    )
+    .with_update(updater, restarter);
     let handler: Arc<dyn IpcHandler> = Arc::new(AgentIpcHandler::new(
         Arc::clone(&store),
         Arc::clone(&protector),
@@ -646,6 +698,93 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(state_dir.is_dir());
         assert_eq!(result.unwrap(), Some(synthetic));
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn update_check_json_shape_with_stubbed_source() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        use sha2::{Digest, Sha256};
+
+        let exe = b"stubbed update executable bytes".to_vec();
+        let digest = hex::encode(Sha256::digest(&exe));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let exe_for_server = exe.clone();
+        let digest_for_server = digest.clone();
+        let addr_for_server = addr.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path == "/manifest.json" {
+                    format!(
+                        r#"{{"version":"0.3.0","exe_url":"http://{addr_for_server}/exe","sha256":"{digest_for_server}"}}"#
+                    )
+                    .into_bytes()
+                } else if path == "/exe" {
+                    exe_for_server.clone()
+                } else {
+                    Vec::new()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let state_dir = unique_temp_dir("update-check");
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut config = Config::minimal("http://127.0.0.1:8000", state_dir.clone()).unwrap();
+        config.update_url = Some(format!("http://{addr}/manifest.json"));
+        config.normalize_and_validate().unwrap();
+
+        let report = update_check_with_config(&config, &state_dir)
+            .await
+            .expect("update check");
+        server.join().unwrap();
+        let value = serde_json::to_value(&report).unwrap();
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "current_version",
+                "error",
+                "latest_version",
+                "source",
+                "staged_path",
+                "update_available"
+            ]
+        );
+        assert_eq!(value["current_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(value["latest_version"], "0.3.0");
+        assert_eq!(value["update_available"], true);
+        assert_eq!(value["source"], "custom_manifest");
+        let expected_staged = state_dir
+            .join("updates")
+            .join("0.3.0")
+            .join("ggclient-agent.new.exe");
+        assert_eq!(
+            value["staged_path"],
+            expected_staged.to_string_lossy().to_string()
+        );
+        assert!(value["error"].is_null());
+        assert_eq!(std::fs::read(&expected_staged).unwrap(), exe);
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

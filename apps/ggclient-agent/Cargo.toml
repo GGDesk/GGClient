@@ -14,6 +14,7 @@ chrono.workspace = true
 ggclient-agent-core = { path = "../../crates/ggclient-agent-core" }
 ggclient-agent-storage = { path = "../../crates/ggclient-agent-storage" }
 ggclient-api = { path = "../../crates/ggclient-api" }
+ggclient-updater = { path = "../../crates/ggclient-updater" }
 ggclient-ipc = { path = "../../crates/ggclient-ipc" }
 ggclient-platform-windows = { path = "../../crates/ggclient-platform-windows" }
 serde_json.workspace = true
@@ -26,3 +27,7 @@ uuid.workspace = true
 # Linux dev hosts get the gated 0600 dev secret fallback only; Windows uses DPAPI.
 [target.'cfg(not(windows))'.dependencies]
 ggclient-agent-storage = { path = "../../crates/ggclient-agent-storage", features = ["dev-secret-file"] }
+
+[dev-dependencies]
+hex.workspace = true
+sha2.workspace = true
