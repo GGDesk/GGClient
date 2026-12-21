@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentStatus, CommandError, Customer, Game, KioskBackend, StaffUnlockResult } from "../lib/types";
 import { describeLaunchError, isSessionExpired, toCommandError } from "../lib/errors";
 import { firstName, greetingForNow, initials, normalizeCustomer, walletDisplay } from "../lib/format";
-import { Brand } from "./Brand";
 import { GameBackdrop, GameThumb } from "./GameArtwork";
 import { StageNotice, StageSkeleton } from "./GameStates";
 import { StaffAccessDialog } from "./StaffAccessDialog";
@@ -235,8 +234,19 @@ export function HomeScreen({
   );
 
   const stationName = (agent.data?.station_name ?? "").trim() || "GGDesk Station";
+  // Café name comes only from the agent status workspace name (plain words).
+  const cafeName = (agent.data?.workspace_name ?? "").trim() || "GGDesk Station";
   const stationStatus: AgentStatus | null =
-    agent.data ?? (agent.error ? { station_name: stationName, status: "offline" } : null);
+    agent.data ??
+    (agent.error
+      ? {
+          station_name: stationName,
+          status: "offline",
+          workspace_name: cafeName,
+          needs_setup: false,
+          setup_completed: true,
+        }
+      : null);
   const statusLoading = agent.loading && !agent.data;
 
   const agentUnreachable =
@@ -293,7 +303,9 @@ export function HomeScreen({
 
         <header className="topbar">
           <div className="topbar__left">
-            <Brand />
+            <span className="topbar__cafe" title={cafeName}>
+              {cafeName}
+            </span>
             <div className="station" aria-label="Station">
               <span className="station__icon" aria-hidden="true">
                 <MonitorIcon />
@@ -495,8 +507,8 @@ export function HomeScreen({
           ) : (
             <StageNotice
               icon={<GamepadIcon />}
-              title="No games assigned to this station yet. Ask staff."
-              detail="Once staff add games to this PC, they'll show up here."
+              title="No games configured yet, ask staff to add a game path in setup"
+              detail="Once a game path is added in setup, the game will show up here."
             />
           )}
         </main>

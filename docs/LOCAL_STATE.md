@@ -1,8 +1,27 @@
 # GGClient Local State — SQLite schema, recovery and offline design
 
-Store: `rusqlite` (bundled SQLite), WAL journal mode, `foreign_keys = ON`, `busy_timeout = 5000`. File: `%ProgramData%\GGClient\agent.db` (dev override via config/env for tests). Migrations: `PRAGMA user_version` 0 → N applied in one transaction at startup; each migration is a Rust function in `ggclient-agent-storage`. Current schema version is **2**. No plaintext secrets (device token, kiosk or staff passwords) ever in this database.
+Store: `rusqlite` (bundled SQLite), WAL journal mode, `foreign_keys = ON`, `busy_timeout = 5000`. File: `%ProgramData%\GGClient\agent.db` (dev override via config/env for tests). Migrations: `PRAGMA user_version` 0 → N applied in one transaction at startup; each migration is a Rust function in `ggclient-agent-storage`. Current schema version is **3**. No plaintext secrets (device token, kiosk or staff passwords) ever in this database.
 
-## Schema (v2)
+## Schema (v3)
+
+### v3 — workspace cache, game paths and local setup games
+
+v3 adds first-run setup + café branding state. A v2 database upgrades in place
+via migration `2 → 3`, which creates the four tables below and preserves all
+existing rows.
+
+| Table | Purpose / key columns |
+|---|---|
+| `workspace_cache` | single row (`singleton = 1`): `tenant_slug`, `tenant_name`, `branch_name`, `pc_name`, `updated_at`. Cached café/workspace identity from provisioning, `GET /device/me` and `GET /device/workspace`; never holds a token. `get_status` reports `workspace_name` from `tenant_name` (falling back to the generic station label only when unknown). |
+| `game_paths` | PK `game_id`: `exe_path`, `working_dir`, `launch_args`, `path_source` (`panel\|local\|device`), `updated_at`. Locally remembered executable paths for panel-assigned or local/default games. Staff-saved paths override panel values (`device`/`local`), and sync never overwrites them. Executable paths are never returned over IPC or written to logs/journal. |
+| `local_games` | PK `game_id`: `installation_id`, `name`, `artwork_url`, `description`, `enabled`, `updated_at`. Metadata for default/local template games configured during setup. |
+| `workspace_games` | PK `game_id`: panel/workspace metadata cached from `GET /device/workspace` — `installation_id`, `name`, `artwork_url`, `description`, `enabled`, `exe_path`, `working_dir`, `launch_args`, `path_source` (`panel\|device\|null`), `updated_at`. |
+
+**Effective game view.** The storage layer merges these tables with `game_assignments`: panel-assigned games keep their server metadata, a cached workspace path is used only when no local/device override exists, and `game_paths` wins over server/sync values (`list_effective_games`). `list_games` (kiosk) exposes only games whose effective executable path is present, so unconfigured templates never reach customers.
+
+**Setup state.** First-run setup is needed until `setup_complete` succeeds (derived from provisioning + at least one added path). `get_setup_state`, `get_setup_games`, `setup_connect_workspace`, `setup_set_game_path` and `setup_complete` operate on these tables; `setup_set_game_path` forwards panel-assigned games to `PUT /device/games/{game_id}/installation` when connected and always persists the local override. Journal events (`setup.workspace_connected`, `setup.game_path_saved`, `setup.completed`, `setup.workspace_games_cached`, `workspace.cache_updated`) contain IDs/sources/counts only — never tokens, executable paths or launch arguments.
+
+### v2 — lockdown/maintenance
 
 v2 adds the lockdown/maintenance tables below. Existing v1 databases upgrade
 in place (migration `1 → 2` creates the new table and preserves all existing

@@ -6,6 +6,14 @@ import type {
   LaunchArgs,
   LockdownStatus,
   LoginArgs,
+  SetupCompleteArgs,
+  SetupCompleteResult,
+  SetupConnectArgs,
+  SetupConnectResult,
+  SetupGamesResult,
+  SetupSetGamePathArgs,
+  SetupSetGamePathResult,
+  SetupState,
   StaffLockResult,
   StaffUnlockArgs,
   StaffUnlockResult,
@@ -34,11 +42,22 @@ export function isPreviewMode(): boolean {
   return !isTauriRuntime();
 }
 
-/** `?preview=home` is honoured only in a plain browser, never inside Tauri. */
-export function isPreviewHomeRequested(): boolean {
-  if (typeof window === "undefined" || isTauriRuntime()) return false;
+/** `?preview=setup|home` is honoured only in a plain browser, never inside Tauri. */
+export function previewModeRequested(): "setup" | "home" | null {
+  if (typeof window === "undefined" || isTauriRuntime()) return null;
   const params = new URLSearchParams(window.location.search);
-  return params.get("preview") === "home";
+  const preview = params.get("preview");
+  if (preview === "home") return "home";
+  if (preview === "setup") return "setup";
+  return null;
+}
+
+export function isPreviewHomeRequested(): boolean {
+  return previewModeRequested() === "home";
+}
+
+export function isPreviewSetupRequested(): boolean {
+  return previewModeRequested() === "setup";
 }
 
 class TauriBackend implements KioskBackend {
@@ -79,6 +98,39 @@ class TauriBackend implements KioskBackend {
     return this.invoke("list_games");
   }
 
+  get_setup_state(): Promise<SetupState> {
+    return this.invoke("get_setup_state");
+  }
+
+  get_setup_games(): Promise<SetupGamesResult> {
+    return this.invoke("get_setup_games");
+  }
+
+  setup_connect_workspace(args: SetupConnectArgs): Promise<SetupConnectResult> {
+    return this.invoke("setup_connect_workspace", {
+      workspace_slug: args.workspace_slug,
+      device_token: args.device_token,
+    });
+  }
+
+  setup_set_game_path(args: SetupSetGamePathArgs): Promise<SetupSetGamePathResult> {
+    const workingDir = args.working_dir?.trim();
+    const launchArgs = args.launch_args?.trim();
+    return this.invoke("setup_set_game_path", {
+      game_id: args.game_id,
+      exe_path: args.exe_path,
+      working_dir: workingDir ? workingDir : null,
+      launch_args: launchArgs ? launchArgs : null,
+    });
+  }
+
+  setup_complete(args?: SetupCompleteArgs): Promise<SetupCompleteResult> {
+    const gameIds = args?.game_ids?.filter((id) => id.trim().length > 0) ?? [];
+    return this.invoke("setup_complete", {
+      game_ids: gameIds.length > 0 ? gameIds : null,
+    });
+  }
+
   launch_game(args: LaunchArgs): Promise<Record<string, unknown>> {
     return this.invoke("launch_game", {
       game_id: args.game_id,
@@ -106,9 +158,12 @@ class TauriBackend implements KioskBackend {
   }
 }
 
-export function createBackend(options: { previewHome?: boolean } = {}): KioskBackend {
+export function createBackend(options: { previewHome?: boolean; previewSetup?: boolean } = {}): KioskBackend {
   if (isTauriRuntime()) {
     return new TauriBackend();
   }
-  return new MockBackend({ autoSession: options.previewHome === true });
+  return new MockBackend({
+    autoSession: options.previewHome === true,
+    needsSetup: options.previewSetup === true,
+  });
 }

@@ -2,6 +2,9 @@ import { useState, type CSSProperties } from "react";
 import { coverTheme, resolveArtworkUrl } from "../lib/artwork";
 import type { Game } from "../lib/types";
 
+/** Minimal artwork fields shared by library games and setup game cards. */
+export type ArtworkGame = Pick<Game, "game_id" | "name" | "artwork_url">;
+
 function GeneratedCover({ game }: { game: Pick<Game, "game_id" | "name"> }) {
   const theme = coverTheme(game);
   const style = {
@@ -24,7 +27,7 @@ function GeneratedCover({ game }: { game: Pick<Game, "game_id" | "name"> }) {
   );
 }
 
-function RemoteArtwork({ src, game, eager = false }: { src: string; game: Game; eager?: boolean }) {
+function RemoteArtwork({ src, game, eager = false }: { src: string; game: ArtworkGame; eager?: boolean }) {
   const [failed, setFailed] = useState(false);
   if (failed) {
     return <GeneratedCover game={game} />;
@@ -44,7 +47,7 @@ function RemoteArtwork({ src, game, eager = false }: { src: string; game: Game; 
 }
 
 /** Full-bleed background art for the selected game (falls back to local cover). */
-export function GameBackdrop({ game }: { game: Game }) {
+export function GameBackdrop({ game }: { game: ArtworkGame }) {
   const src = resolveArtworkUrl(game.artwork_url);
   return (
     <div className="stage__art" key={src ?? game.game_id}>
@@ -54,7 +57,7 @@ export function GameBackdrop({ game }: { game: Game }) {
 }
 
 /** Square thumbnail cover used in the game rail. */
-export function GameThumb({ game }: { game: Game }) {
+export function GameThumb({ game }: { game: ArtworkGame }) {
   const src = resolveArtworkUrl(game.artwork_url);
   return (
     <div className="game-thumb">

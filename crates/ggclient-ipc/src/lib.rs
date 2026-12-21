@@ -1,8 +1,10 @@
 //! Authenticated local IPC protocol for GGClient Agent.
 //!
 //! Framing is a 4-byte little-endian length prefix followed by UTF-8 JSON,
-//! capped at 64 KiB per frame. Exposes `ping`, `get_status`, cached `list_games`
-//! and `launch_game`; every other method is rejected with `unsupported_method`.
+//! capped at 64 KiB per frame. Exposes `ping`, `get_status`, cached `list_games`,
+//! `launch_game`, the kiosk first-run setup methods and the audited staff
+//! lockdown methods; every other method is rejected with `unsupported_method`.
+//! New setup requests are validated here before any handler or OS call runs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -190,6 +192,12 @@ pub struct GetStatusResult {
     pub api_reachable: bool,
     pub games_cached: i64,
     pub pending_commands: i64,
+    /// Café/workspace display name (tenant name; `GGDesk Station` when unknown).
+    pub workspace_name: String,
+    /// True while first-run setup has not been completed yet.
+    pub needs_setup: bool,
+    /// Persisted setup-completed flag (idempotent once true).
+    pub setup_completed: bool,
 }
 
 /// Health of a cached game installation as exposed over IPC. The kiosk never
@@ -266,6 +274,264 @@ fn validate_launch_identifier(value: &str, field: &str) -> Result<(), IpcError> 
 pub struct LaunchGameResult {
     pub launched: bool,
     pub game_id: String,
+}
+
+// ---- First-run setup DTOs (kiosk-safe) ----
+
+/// Maximum executable path length accepted by first-run setup.
+pub const MAX_SETUP_PATH_LEN: usize = 512;
+/// Maximum launch args length accepted by first-run setup.
+pub const MAX_SETUP_ARGS_LEN: usize = 1024;
+/// Maximum workspace slug length accepted by setup connect.
+pub const MAX_WORKSPACE_SLUG_LEN: usize = 100;
+
+/// Cached workspace identity exposed to the kiosk during setup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SetupWorkspaceInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Safe game card shown by the setup wizard and the kiosk library. Never
+/// carries executable paths, working directories or launch arguments; only
+/// whether a path has been added and where it came from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupGame {
+    pub game_id: String,
+    pub installation_id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub path_added: bool,
+    pub path_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupStateResult {
+    pub needs_setup: bool,
+    pub workspace: Option<SetupWorkspaceInfo>,
+    pub games: Vec<SetupGame>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupGamesResult {
+    pub games: Vec<SetupGame>,
+}
+
+/// Credentials submitted by the kiosk to connect a workspace. `Debug` never
+/// prints the device token.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SetupConnectParams {
+    pub workspace_slug: String,
+    pub device_token: String,
+}
+
+impl std::fmt::Debug for SetupConnectParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupConnectParams")
+            .field("workspace_slug", &self.workspace_slug)
+            .field("device_token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SetupConnectParams {
+    pub fn validate(&self) -> Result<(), IpcError> {
+        let slug = self.workspace_slug.trim();
+        if slug.is_empty() || slug.chars().count() > MAX_WORKSPACE_SLUG_LEN {
+            return Err(IpcError::invalid_request(
+                "invalid workspace_slug: must be 1..=100 characters",
+            ));
+        }
+        let bytes = slug.as_bytes();
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || !bytes.first().is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(IpcError::invalid_request(
+                "invalid workspace_slug: use letters, numbers, hyphens, underscores or dots",
+            ));
+        }
+        let token = self.device_token.trim();
+        if token.is_empty() || token.len() > 4096 {
+            return Err(IpcError::invalid_request(
+                "invalid device_token: must be 1..=4096 characters",
+            ));
+        }
+        if token.chars().any(|c| c.is_control()) {
+            return Err(IpcError::invalid_request(
+                "invalid device_token: must not contain control characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupConnectedWorkspace {
+    pub name: String,
+    pub slug: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupConnectResult {
+    pub connected: bool,
+    pub workspace: SetupConnectedWorkspace,
+    pub station_name: String,
+}
+
+/// Validates an absolute executable or directory path for first-run setup.
+/// Accepts Windows drive paths, UNC paths and POSIX absolute paths (for dev).
+/// Error messages never echo the supplied path.
+pub fn validate_setup_path(value: &str, field: &str, require_file: bool) -> Result<(), String> {
+    let v = value.trim();
+    if v.is_empty() || v.len() > MAX_SETUP_PATH_LEN {
+        return Err(format!(
+            "invalid {field}: must be 1..={MAX_SETUP_PATH_LEN} characters"
+        ));
+    }
+    if v.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(format!(
+            "invalid {field}: must not contain control characters"
+        ));
+    }
+    let bytes = v.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let unc_absolute = v.starts_with(r"\\") && v.len() > 2;
+    let posix_absolute = v.starts_with('/');
+    if !(drive_absolute || unc_absolute || posix_absolute) {
+        return Err(format!("invalid {field}: must be an absolute path"));
+    }
+    let components: Vec<&str> = v
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let prefix_only = components.is_empty()
+        || (drive_absolute && components.len() <= 1)
+        || (unc_absolute && components.len() <= 1);
+    if prefix_only {
+        return Err(format!("invalid {field}: must name a path"));
+    }
+    if components.iter().any(|part| *part == ".." || *part == ".") {
+        return Err(format!(
+            "invalid {field}: must not contain '.' or '..' segments"
+        ));
+    }
+    if require_file && (v.ends_with('/') || v.ends_with('\\')) {
+        return Err(format!("invalid {field}: must name a file"));
+    }
+    Ok(())
+}
+
+/// Validates a game executable path (portable portion; Windows existence is
+/// checked by the agent core before saving).
+pub fn validate_setup_exe_path(value: &str) -> Result<(), IpcError> {
+    validate_setup_path(value, "exe_path", true).map_err(IpcError::invalid_request)
+}
+
+fn validate_optional_directory(value: Option<&str>, field: &str) -> Result<(), IpcError> {
+    if let Some(dir) = value {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            validate_setup_path(trimmed, field, false).map_err(IpcError::invalid_request)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_launch_args(value: Option<&str>) -> Result<(), IpcError> {
+    if let Some(args) = value {
+        if args.chars().count() > MAX_SETUP_ARGS_LEN {
+            return Err(IpcError::invalid_request(
+                "invalid launch_args: must be at most 1024 characters",
+            ));
+        }
+        if args.chars().any(|c| c.is_control()) {
+            return Err(IpcError::invalid_request(
+                "invalid launch_args: must not contain control characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Request body for `setup_set_game_path`. `Debug` never prints the executable
+/// path, working directory or launch arguments.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SetupSetGamePathParams {
+    pub game_id: String,
+    pub exe_path: String,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub launch_args: Option<String>,
+}
+
+impl std::fmt::Debug for SetupSetGamePathParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupSetGamePathParams")
+            .field("game_id", &self.game_id)
+            .field("exe_path", &"<redacted>")
+            .field("working_dir", &"<redacted>")
+            .field("launch_args", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SetupSetGamePathParams {
+    pub fn validate(&self) -> Result<(), IpcError> {
+        validate_launch_identifier(&self.game_id, "game_id")?;
+        validate_setup_exe_path(&self.exe_path)?;
+        validate_optional_directory(self.working_dir.as_deref(), "working_dir")?;
+        validate_optional_launch_args(self.launch_args.as_deref())?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupSetGamePathResult {
+    pub game_id: String,
+    pub saved: bool,
+    pub path_source: String,
+}
+
+/// Request body for `setup_complete`; optional subset of game IDs the staff
+/// member configured. Unknown fields are rejected.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SetupCompleteParams {
+    #[serde(default)]
+    pub game_ids: Option<Vec<String>>,
+}
+
+impl SetupCompleteParams {
+    pub fn validate(&self) -> Result<(), IpcError> {
+        if let Some(ids) = &self.game_ids {
+            if ids.len() > 200 {
+                return Err(IpcError::invalid_request(
+                    "invalid game_ids: at most 200 entries are allowed",
+                ));
+            }
+            for id in ids {
+                validate_launch_identifier(id, "game_ids")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupCompleteResult {
+    pub completed: bool,
 }
 
 // ---- Kiosk lockdown / maintenance DTOs ----

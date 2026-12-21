@@ -772,16 +772,18 @@ where
         Arc::clone(&lockdown_controller),
         api.clone(),
     );
-    let handler: Arc<dyn IpcHandler> = Arc::new(
-        AgentIpcHandler::new(
-            Arc::clone(&store),
-            Arc::clone(&protector),
-            Arc::clone(&status),
-            Arc::new(config.clone()),
-            Arc::clone(&clock),
-        )
-        .with_maintenance(maintenance.clone()),
-    );
+    let mut kiosk_handler = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&protector),
+        Arc::clone(&status),
+        Arc::new(config.clone()),
+        Arc::clone(&clock),
+    )
+    .with_maintenance(maintenance.clone());
+    if let Some(api) = api.clone() {
+        kiosk_handler = kiosk_handler.with_api(api);
+    }
+    let handler: Arc<dyn IpcHandler> = Arc::new(kiosk_handler);
     let admin_handler: Arc<dyn IpcHandler> = Arc::new(AdminIpcHandler::new(
         Arc::clone(&store),
         Arc::clone(&clock),

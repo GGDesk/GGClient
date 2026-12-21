@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ggclient_agent_storage::{ApiState, DevFallbackProtector, SecretProtector, StateStore};
 use ggclient_api::{
-    AckRequest, ApiError, DeviceApi, DeviceCommand, DeviceMeResponse, GameAssignment,
-    HeartbeatRequest, HeartbeatResponse, PcSnapshot,
+    AckRequest, ApiError, BranchInfo, DeviceApi, DeviceCommand, DeviceMeResponse, GameAssignment,
+    GameInstallationRequest, GameInstallationResponse, HeartbeatRequest, HeartbeatResponse,
+    PcSnapshot, TenantInfo, WorkspaceGame, WorkspacePc, WorkspaceResponse,
 };
 use ggclient_ipc::{dispatch_request, IpcHandler, LaunchGameParams, Request, ShutdownController};
 use ggclient_updater::{ServiceRestarter, UpdateClient, UpdateSource};
@@ -134,6 +135,9 @@ struct FakeApi {
     me_queue: Mutex<VecDeque<Result<DeviceMeResponse, ApiError>>>,
     ack_queue: Mutex<VecDeque<Result<DeviceCommand, ApiError>>>,
     ack_calls: Mutex<Vec<(Uuid, AckRequest)>>,
+    workspace_queue: Mutex<VecDeque<Result<WorkspaceResponse, ApiError>>>,
+    install_queue: Mutex<VecDeque<Result<GameInstallationResponse, ApiError>>>,
+    install_calls: Mutex<Vec<(String, GameInstallationRequest)>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -152,6 +156,14 @@ impl FakeApi {
 
     fn push_ack(&self, result: Result<DeviceCommand, ApiError>) {
         self.ack_queue.lock().unwrap().push_back(result);
+    }
+
+    fn push_workspace(&self, result: Result<WorkspaceResponse, ApiError>) {
+        self.workspace_queue.lock().unwrap().push_back(result);
+    }
+
+    fn push_install(&self, result: Result<GameInstallationResponse, ApiError>) {
+        self.install_queue.lock().unwrap().push_back(result);
     }
 
     fn calls(&self) -> Vec<String> {
@@ -219,6 +231,43 @@ impl DeviceApi for FakeApi {
                 })
             })
     }
+
+    async fn workspace(&self) -> Result<WorkspaceResponse, ApiError> {
+        self.calls.lock().unwrap().push("workspace".into());
+        self.workspace_queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(ApiError::Network {
+                    message: "fake workspace queue is empty".into(),
+                })
+            })
+    }
+
+    async fn report_game_installation(
+        &self,
+        game_id: &str,
+        request: GameInstallationRequest,
+    ) -> Result<GameInstallationResponse, ApiError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("install:{game_id}"));
+        self.install_calls
+            .lock()
+            .unwrap()
+            .push((game_id.to_string(), request));
+        self.install_queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(ApiError::Config {
+                    message: "fake install queue is empty".into(),
+                })
+            })
+    }
 }
 
 fn make_me(status: &str, game_count: usize, pending: &[(&str, &str)]) -> DeviceMeResponse {
@@ -279,6 +328,17 @@ fn make_me(status: &str, game_count: usize, pending: &[(&str, &str)]) -> DeviceM
             games,
         },
         pending_commands,
+        tenant: Some(TenantInfo {
+            id: TENANT_ID.into(),
+            name: "Neon Arcade".into(),
+            slug: "neon-arcade".into(),
+            currency: Some("USD".into()),
+            timezone: Some("UTC".into()),
+        }),
+        branch: Some(BranchInfo {
+            id: BRANCH_ID.into(),
+            name: "Downtown".into(),
+        }),
     }
 }
 
@@ -2827,4 +2887,1035 @@ async fn disabled_auto_update_loop_returns_without_waiting() {
     )
     .await
     .expect("disabled update loop must return immediately");
+}
+
+// ---------------------------------------------------------------------------
+// First-run setup wizard: storage, API, IPC and handler integration
+// ---------------------------------------------------------------------------
+
+mod setup_tests {
+    use super::*;
+    use crate::setup::FixedPathExistence;
+    use ggclient_api::WorkspaceResponse;
+    use ggclient_ipc::{IpcError, SetupCompleteParams, SetupConnectParams, SetupSetGamePathParams};
+
+    fn setup_handler(
+        store: &SharedStore,
+        config: &Arc<Config>,
+        protector: &Arc<dyn SecretProtector>,
+        clock: &Arc<dyn Clock>,
+        api: Option<Arc<FakeApi>>,
+        present: bool,
+    ) -> AgentIpcHandler {
+        let handler = AgentIpcHandler::new(
+            Arc::clone(store),
+            Arc::clone(protector),
+            Arc::new(RuntimeStatus::new()),
+            Arc::clone(config),
+            Arc::clone(clock),
+        )
+        .with_path_checker(if present {
+            FixedPathExistence::all_present()
+        } else {
+            FixedPathExistence::none_present()
+        });
+        match api {
+            Some(fake) => handler.with_api(fake),
+            None => handler,
+        }
+    }
+
+    fn workspace_response(games: Vec<WorkspaceGame>) -> WorkspaceResponse {
+        WorkspaceResponse {
+            tenant: TenantInfo {
+                id: TENANT_ID.into(),
+                name: "Neon Arcade".into(),
+                slug: "neon-arcade".into(),
+                currency: Some("USD".into()),
+                timezone: Some("UTC".into()),
+            },
+            branch: BranchInfo {
+                id: BRANCH_ID.into(),
+                name: "Downtown".into(),
+            },
+            pc: Some(WorkspacePc {
+                id: PC_ID.into(),
+                name: "Station 04".into(),
+            }),
+            games,
+        }
+    }
+
+    fn ws_game(
+        game_id: &str,
+        name: &str,
+        enabled: bool,
+        exe_path: Option<&str>,
+        path_source: Option<&str>,
+    ) -> WorkspaceGame {
+        WorkspaceGame {
+            game_id: game_id.into(),
+            installation_id: format!("inst-{game_id}"),
+            name: name.into(),
+            artwork_url: Some("https://cdn.example/art.png".into()),
+            description: Some(format!("{name} description")),
+            enabled,
+            exe_path: exe_path.map(ToString::to_string),
+            working_dir: None,
+            launch_args: Some("--panel-arg".into()),
+            path_source: path_source.map(ToString::to_string),
+        }
+    }
+
+    fn no_tenant_me() -> DeviceMeResponse {
+        let mut me = make_me("available", 0, &[]);
+        me.tenant = None;
+        me.branch = None;
+        me
+    }
+
+    async fn connect(
+        handler: &AgentIpcHandler,
+        slug: &str,
+    ) -> Result<ggclient_ipc::SetupConnectResult, IpcError> {
+        handler
+            .setup_connect_workspace(&SetupConnectParams {
+                workspace_slug: slug.into(),
+                device_token: TOKEN.into(),
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn setup_connect_validates_workspace_token_and_rejects_mismatch_without_storing() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+
+        // Fresh station: setup needed, no workspace cached, no games.
+        let state = handler.get_setup_state().await.unwrap();
+        assert!(state.needs_setup);
+        assert!(state.workspace.is_none());
+        assert!(state.games.is_empty());
+
+        // Mismatched workspace slug is rejected generically and stores nothing.
+        api.push_me(Ok(make_me("available", 0, &[])));
+        let err = connect(&handler, "other-cafe").await.unwrap_err();
+        assert_eq!(err.code, "workspace_connect_failed");
+        assert_eq!(err.message, "Workspace or device token is invalid.");
+        {
+            let guard = lock_store(&store);
+            assert!(guard.provisioning().unwrap().is_none());
+            assert!(!guard.token_path().exists());
+            assert!(guard.workspace_cache().unwrap().is_none());
+            assert!(guard.journal_rows().unwrap().is_empty());
+        }
+
+        // Unauthorized token maps to the same generic error with no persistence.
+        api.push_me(Err(ApiError::Unauthorized {
+            code: "unauthorized".into(),
+            message: "Invalid device token".into(),
+        }));
+        let err = connect(&handler, "neon-arcade").await.unwrap_err();
+        assert_eq!(err.code, "workspace_connect_failed");
+        assert_eq!(err.message, "Workspace or device token is invalid.");
+        assert!(lock_store(&store).provisioning().unwrap().is_none());
+
+        // Case-insensitive slug match connects and caches café identity.
+        api.push_me(Ok(make_me("available", 0, &[])));
+        let result = connect(&handler, "Neon-Arcade").await.unwrap();
+        assert!(result.connected);
+        assert_eq!(result.workspace.name, "Neon Arcade");
+        assert_eq!(result.workspace.slug, "neon-arcade");
+        assert_eq!(result.station_name, "Real-PC-1");
+        {
+            let guard = lock_store(&store);
+            assert!(guard.provisioning().unwrap().is_some());
+            assert_eq!(
+                guard.load_token(protector.as_ref()).unwrap(),
+                TOKEN.as_bytes()
+            );
+            let cache = guard.workspace_cache().unwrap().unwrap();
+            assert_eq!(cache.tenant_slug.as_deref(), Some("neon-arcade"));
+            assert_eq!(cache.tenant_name.as_deref(), Some("Neon Arcade"));
+            assert!(guard
+                .journal_rows()
+                .unwrap()
+                .iter()
+                .any(|j| j.event_type == "setup.workspace_connected"
+                    && j.entity_id.as_deref() == Some(PC_ID)));
+            // Audit journal never contains the token.
+            assert!(guard
+                .journal_rows()
+                .unwrap()
+                .iter()
+                .all(|j| !j.details_json.contains(TOKEN)));
+        }
+
+        // Still needs setup until game paths are added and setup completes.
+        let state = handler.get_setup_state().await.unwrap();
+        assert!(state.needs_setup);
+        let workspace = state.workspace.unwrap();
+        assert_eq!(workspace.slug.as_deref(), Some("neon-arcade"));
+        assert_eq!(workspace.name.as_deref(), Some("Neon Arcade"));
+        // Default cards are exposed even before fetching /device/workspace.
+        assert_eq!(state.games.len(), 6);
+        assert!(state.games.iter().all(|g| !g.path_added));
+
+        // get_status carries the café name and setup status.
+        let status = handler.get_status().unwrap();
+        assert_eq!(status.workspace_name, "Neon Arcade");
+        assert!(status.needs_setup);
+        assert!(!status.setup_completed);
+
+        // Invalid params are rejected by the handler directly as well.
+        let err = handler
+            .setup_connect_workspace(&SetupConnectParams {
+                workspace_slug: "neon arcade".into(),
+                device_token: TOKEN.into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        let err = handler
+            .setup_connect_workspace(&SetupConnectParams {
+                workspace_slug: "neon-arcade".into(),
+                device_token: "  ".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(!format!(
+            "{:?}",
+            SetupConnectParams {
+                workspace_slug: "neon-arcade".into(),
+                device_token: "ggdev_leaky".into(),
+            }
+        )
+        .contains("ggdev_leaky"));
+    }
+
+    #[tokio::test]
+    async fn setup_connect_maps_network_rate_limit_and_missing_tenant_safely() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+
+        api.push_me(Err(ApiError::Network {
+            message: "connection refused to http://127.0.0.1".into(),
+        }));
+        let err = connect(&handler, "neon-arcade").await.unwrap_err();
+        assert_eq!(err.code, "api_unreachable");
+        assert!(!err.message.contains("127.0.0.1"));
+
+        api.push_me(Err(ApiError::RateLimited {
+            code: "rate_limited".into(),
+            message: "slow down".into(),
+            retry_after: None,
+        }));
+        let err = connect(&handler, "neon-arcade").await.unwrap_err();
+        assert_eq!(err.code, "rate_limited");
+
+        // A device response without tenant metadata cannot prove workspace match.
+        api.push_me(Ok(no_tenant_me()));
+        let err = connect(&handler, "neon-arcade").await.unwrap_err();
+        assert_eq!(err.code, "workspace_connect_failed");
+        assert!(lock_store(&store).provisioning().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn get_setup_games_returns_defaults_when_panel_empty_and_marks_local_paths() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+
+        // Not connected yet -> get_setup_games refuses.
+        let err = handler.get_setup_games().await.unwrap_err();
+        assert_eq!(err.code, "workspace_not_connected");
+
+        api.push_me(Ok(make_me("available", 0, &[])));
+        connect(&handler, "neon-arcade").await.unwrap();
+
+        api.push_workspace(Ok(workspace_response(vec![])));
+        let games = handler.get_setup_games().await.unwrap().games;
+        let names: Vec<&str> = games.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Valorant",
+                "Counter-Strike 2",
+                "GTA V",
+                "Fortnite",
+                "Apex Legends",
+                "Dota 2"
+            ]
+        );
+        assert_eq!(games.len(), 6);
+        for game in &games {
+            assert!(!game.path_added);
+            assert!(game.path_source.is_none());
+            assert!(game.description.is_some());
+            // Fortnite has no stable direct artwork URL and falls back to the
+            // generated local cover; the other templates carry verified URLs.
+            if game.game_id == "default-fortnite" {
+                assert!(game.artwork_url.is_none());
+            } else {
+                assert!(game.artwork_url.is_some(), "{} needs artwork", game.game_id);
+            }
+        }
+        assert_eq!(games[0].game_id, "default-valorant");
+        assert_eq!(games[0].installation_id, "inst-default-valorant");
+        assert_eq!(
+            games[0].artwork_url.as_deref(),
+            Some("https://media.valorant-api.com/maps/7eaecc1b-4337-bbf6-6ab9-04b8f06b3319/splash.png")
+        );
+        let fortnite = games
+            .iter()
+            .find(|g| g.game_id == "default-fortnite")
+            .unwrap();
+        assert_eq!(fortnite.artwork_url, None);
+
+        // Add a local path for a default template.
+        let params = SetupSetGamePathParams {
+            game_id: "default-valorant".into(),
+            exe_path: "C:\\Secret\\Riot Games\\VALORANT\\valorant.exe".into(),
+            working_dir: Some("C:\\Secret\\Riot Games\\VALORANT".into()),
+            launch_args: Some("-fullscreen".into()),
+        };
+        let saved = handler.setup_set_game_path(&params).await.unwrap();
+        assert_eq!(saved.game_id, "default-valorant");
+        assert!(saved.saved);
+        assert_eq!(saved.path_source, "local");
+        let serialized = serde_json::to_string(&saved).unwrap();
+        assert!(!serialized.contains("Secret"));
+        assert!(!serialized.contains("valorant.exe"));
+
+        // Next fetch shows path_added on the configured template only.
+        api.push_workspace(Ok(workspace_response(vec![])));
+        let games = handler.get_setup_games().await.unwrap().games;
+        let valorant = games
+            .iter()
+            .find(|g| g.game_id == "default-valorant")
+            .unwrap();
+        assert!(valorant.path_added);
+        assert_eq!(valorant.path_source.as_deref(), Some("local"));
+        assert!(games
+            .iter()
+            .filter(|g| g.game_id != "default-valorant")
+            .all(|g| !g.path_added && g.path_source.is_none()));
+        // Setup state games expose the same safe fields.
+        let state = handler.get_setup_state().await.unwrap();
+        assert!(state
+            .games
+            .iter()
+            .any(|g| g.game_id == "default-valorant" && g.path_added));
+        let serialized_state = serde_json::to_string(&state).unwrap();
+        for needle in ["Secret", "valorant.exe", "-fullscreen", "Riot Games"] {
+            assert!(!serialized_state.contains(needle), "leaked {needle}");
+        }
+
+        // Offline (API failure) with cached local games falls back to local data.
+        api.push_workspace(Err(ApiError::Network {
+            message: "down".into(),
+        }));
+        let games = handler.get_setup_games().await.unwrap().games;
+        assert!(games
+            .iter()
+            .any(|g| g.game_id == "default-valorant" && g.path_added));
+    }
+
+    #[tokio::test]
+    async fn get_setup_games_filters_disabled_panel_games_and_reports_path_sources() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+        api.push_me(Ok(make_me("available", 0, &[])));
+        connect(&handler, "neon-arcade").await.unwrap();
+
+        let g1 = "44444444-4444-4444-8444-000000000101";
+        let g2 = "44444444-4444-4444-8444-000000000102";
+        let g3 = "44444444-4444-4444-8444-000000000103";
+        let g4 = "44444444-4444-4444-8444-000000000104";
+        api.push_workspace(Ok(workspace_response(vec![
+            ws_game(
+                g1,
+                "Panel Ready",
+                true,
+                Some("C:\\Panel\\ready.exe"),
+                Some("panel"),
+            ),
+            ws_game(g2, "Panel Missing", true, None, None),
+            ws_game(
+                g3,
+                "Panel Disabled",
+                false,
+                Some("C:\\Panel\\off.exe"),
+                Some("panel"),
+            ),
+            ws_game(
+                g4,
+                "Device Saved",
+                true,
+                Some("D:\\Device\\saved.exe"),
+                Some("device"),
+            ),
+        ])));
+        let games = handler.get_setup_games().await.unwrap().games;
+        // Cards are sorted by name (case-insensitive) and disabled games are hidden.
+        let ids: Vec<&str> = games.iter().map(|g| g.game_id.as_str()).collect();
+        assert_eq!(ids, vec![g4, g2, g1]);
+        assert!(games[0].path_added);
+        assert_eq!(games[0].path_source.as_deref(), Some("device"));
+        assert!(!games[1].path_added);
+        assert_eq!(games[1].path_source, None);
+        assert!(games[2].path_added);
+        assert_eq!(games[2].path_source.as_deref(), Some("panel"));
+        let serialized = serde_json::to_string(&games).unwrap();
+        for needle in ["C:\\\\Panel", "D:\\\\Device", "ready.exe", "--panel-arg"] {
+            assert!(!serialized.contains(needle), "leaked {needle}");
+        }
+
+        // No cache at all + API failure returns a friendly unreachable error.
+        let fresh_dir = tempdir().unwrap();
+        let fresh_store = open_store(fresh_dir.path());
+        let fresh_config = Arc::new(test_config(fresh_dir.path()));
+        let fresh_api = FakeApi::new();
+        let fresh_handler = setup_handler(
+            &fresh_store,
+            &fresh_config,
+            &protector,
+            &clock,
+            Some(fresh_api.clone()),
+            true,
+        );
+        fresh_api.push_me(Ok(make_me("available", 0, &[])));
+        connect(&fresh_handler, "neon-arcade").await.unwrap();
+        fresh_api.push_workspace(Err(ApiError::Network {
+            message: "http://127.0.0.1 unreachable".into(),
+        }));
+        let err = fresh_handler.get_setup_games().await.unwrap_err();
+        assert_eq!(err.code, "api_unreachable");
+        assert!(!err.message.contains("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn setup_set_game_path_reports_panel_games_and_local_fallback_rules() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+
+        // Offline/not connected: local template saves without any API call.
+        let offline_handler = setup_handler(&store, &config, &protector, &clock, None, true);
+        let saved = offline_handler
+            .setup_set_game_path(&SetupSetGamePathParams {
+                game_id: "default-cs2".into(),
+                exe_path: "/opt/steam/steamapps/common/Counter-Strike 2/game.exe".into(),
+                working_dir: None,
+                launch_args: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.path_source, "local");
+        // OP list_games returns the configured local template even before provisioning.
+        let list = offline_handler.list_games().unwrap();
+        assert_eq!(list.games.len(), 1);
+        assert_eq!(list.games[0].game_id, "default-cs2");
+
+        // Unknown game ids are rejected.
+        let err = offline_handler
+            .setup_set_game_path(&SetupSetGamePathParams {
+                game_id: "not-a-template".into(),
+                exe_path: "/opt/game.exe".into(),
+                working_dir: None,
+                launch_args: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "game_not_found");
+
+        // Connected station with a panel-assigned game.
+        let store2_dir = tempdir().unwrap();
+        let store2 = open_store(store2_dir.path());
+        let config2 = Arc::new(test_config(store2_dir.path()));
+        let api2 = FakeApi::new();
+        let handler = setup_handler(
+            &store2,
+            &config2,
+            &protector,
+            &clock,
+            Some(api2.clone()),
+            true,
+        );
+        let panel_game = "44444444-4444-4444-8444-000000000201";
+        let mut me = make_me("available", 0, &[]);
+        me.pc.games.push(GameAssignment {
+            pc_id: uuid(PC_ID),
+            game_id: uuid(panel_game),
+            name: "Panel Shooter".into(),
+            artwork_url: Some("https://cdn.example/shooter.png".into()),
+            description: Some("Shoot things".into()),
+            enabled: true,
+            exe_path: None,
+            launch_args: None,
+            working_dir: None,
+            is_installed: false,
+            updated_at: None,
+        });
+        api2.push_me(Ok(me));
+        connect(&handler, "neon-arcade").await.unwrap();
+
+        // Panel PUT failure surfaces a friendly error and does not save a path.
+        api2.push_install(Err(ApiError::NotFound {
+            code: "not_found".into(),
+            message: "Game installation not found".into(),
+        }));
+        let err = handler
+            .setup_set_game_path(&SetupSetGamePathParams {
+                game_id: panel_game.into(),
+                exe_path: "D:\\Games\\Panel Shooter\\game.exe".into(),
+                working_dir: None,
+                launch_args: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "game_not_assigned");
+        assert!(handler
+            .list_games()
+            .unwrap()
+            .games
+            .iter()
+            .all(|g| g.game_id != panel_game));
+
+        // Successful PUT: sent exact path/args, stores locally as device source,
+        // returns path_source "panel" and never returns the path.
+        api2.push_install(Ok(GameInstallationResponse {
+            game_id: panel_game.into(),
+            installation_id: "inst-panel".into(),
+            accepted: true,
+            path_source: Some("device".into()),
+        }));
+        let saved = handler
+            .setup_set_game_path(&SetupSetGamePathParams {
+                game_id: panel_game.into(),
+                exe_path: "D:\\Games\\Panel Shooter\\game.exe".into(),
+                working_dir: Some("D:\\Games\\Panel Shooter".into()),
+                launch_args: Some("-windowed".into()),
+            })
+            .await
+            .unwrap();
+        assert!(saved.saved);
+        assert_eq!(saved.path_source, "panel");
+        assert!(!serde_json::to_string(&saved)
+            .unwrap()
+            .contains("Panel Shooter"));
+        {
+            let calls = api2.install_calls.lock().unwrap();
+            // Two attempts were recorded: the rejected one and this success.
+            assert_eq!(calls.len(), 2);
+            let (game_id, request) = &calls[1];
+            assert_eq!(game_id, panel_game);
+            assert_eq!(request.exe_path, "D:\\Games\\Panel Shooter\\game.exe");
+            assert_eq!(
+                request.working_dir.as_deref(),
+                Some("D:\\Games\\Panel Shooter")
+            );
+            assert_eq!(request.launch_args.as_deref(), Some("-windowed"));
+            assert!(!format!("{request:?}").contains("Panel Shooter"));
+        }
+        let list = handler.list_games().unwrap();
+        assert_eq!(list.games.len(), 1);
+        assert_eq!(list.games[0].game_id, panel_game);
+        assert_eq!(list.games[0].name, "Panel Shooter");
+        let stored_path = lock_store(&store2).game_path(panel_game).unwrap().unwrap();
+        assert_eq!(stored_path.path_source, "device");
+        assert_eq!(stored_path.exe_path, "D:\\Games\\Panel Shooter\\game.exe");
+
+        // Workspace refresh now reports path_added true from the device path.
+        api2.push_workspace(Ok(workspace_response(vec![ws_game(
+            panel_game,
+            "Panel Shooter",
+            true,
+            None,
+            None,
+        )])));
+        let games = handler.get_setup_games().await.unwrap().games;
+        assert_eq!(games.len(), 1);
+        assert!(games[0].path_added);
+        assert_eq!(games[0].path_source.as_deref(), Some("device"));
+
+        // Rejected PUT response (accepted: false) is an error.
+        api2.push_install(Ok(GameInstallationResponse {
+            game_id: panel_game.into(),
+            installation_id: "inst-panel".into(),
+            accepted: false,
+            path_source: None,
+        }));
+        let err = handler
+            .setup_set_game_path(&SetupSetGamePathParams {
+                game_id: panel_game.into(),
+                exe_path: "D:\\Other\\game.exe".into(),
+                working_dir: None,
+                launch_args: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "setup_save_failed");
+    }
+
+    #[tokio::test]
+    async fn setup_set_game_path_existence_check_and_portable_validation() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let handler = setup_handler(&store, &config, &protector, &clock, None, false);
+
+        let missing = handler
+            .setup_set_game_path(&SetupSetGamePathParams {
+                game_id: "default-dota-2".into(),
+                exe_path: "C:\\VerySecret\\Dota 2\\game\\bin\\win64\\dota2.exe".into(),
+                working_dir: None,
+                launch_args: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "path_not_found");
+        for needle in ["VerySecret", "dota2.exe", "C:\\\\"] {
+            assert!(!missing.message.contains(needle));
+        }
+        assert!(lock_store(&store)
+            .game_path("default-dota-2")
+            .unwrap()
+            .is_none());
+
+        for bad in [
+            "",
+            "relative.exe",
+            "C:relative.exe",
+            "/",
+            "C:\\Games\\..\\escape.exe",
+            "C:\\Games\\bad\u{0001}.exe",
+            "/opt/games/game.exe/",
+        ] {
+            let err = handler
+                .setup_set_game_path(&SetupSetGamePathParams {
+                    game_id: "default-dota-2".into(),
+                    exe_path: bad.into(),
+                    working_dir: None,
+                    launch_args: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_request", "path {bad:?}");
+            if !bad.is_empty() {
+                assert!(!err.message.contains(bad));
+            }
+        }
+        // Valid POSIX/dev and Windows paths pass validation; existence checker
+        // then decides (always true in this injected instance).
+        let handler_present = setup_handler(&store, &config, &protector, &clock, None, true);
+        for path in [
+            "/opt/games/dota.exe",
+            "C:\\Games\\dota.exe",
+            "\\\\server\\share\\dota.exe",
+        ] {
+            let result = handler_present
+                .setup_set_game_path(&SetupSetGamePathParams {
+                    game_id: "default-dota-2".into(),
+                    exe_path: path.into(),
+                    working_dir: None,
+                    launch_args: None,
+                })
+                .await
+                .unwrap();
+            assert!(result.saved, "path {path}");
+        }
+        // Bad working_dir / launch args / game id are rejected.
+        for params in [
+            SetupSetGamePathParams {
+                game_id: "default-dota-2".into(),
+                exe_path: "/opt/dota.exe".into(),
+                working_dir: Some("relative".into()),
+                launch_args: None,
+            },
+            SetupSetGamePathParams {
+                game_id: "default-dota-2".into(),
+                exe_path: "/opt/dota.exe".into(),
+                working_dir: None,
+                launch_args: Some("-a\nb".into()),
+            },
+            SetupSetGamePathParams {
+                game_id: "../dota".into(),
+                exe_path: "/opt/dota.exe".into(),
+                working_dir: None,
+                launch_args: None,
+            },
+        ] {
+            let err = handler_present
+                .setup_set_game_path(&params)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_complete_gates_on_connected_workspace_and_added_paths_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+
+        // Not connected -> gated.
+        let err = handler
+            .setup_complete(&SetupCompleteParams::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "workspace_not_connected");
+        assert!(!lock_store(&store).setup_completed().unwrap());
+
+        api.push_me(Ok(make_me("available", 0, &[])));
+        connect(&handler, "neon-arcade").await.unwrap();
+        // Connected but no path added -> gated.
+        let err = handler
+            .setup_complete(&SetupCompleteParams::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "setup_incomplete");
+        let err = handler
+            .setup_complete(&SetupCompleteParams {
+                game_ids: Some(vec!["default-valorant".into()]),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "setup_incomplete");
+        assert!(!lock_store(&store).setup_completed().unwrap());
+
+        handler
+            .setup_set_game_path(&SetupSetGamePathParams {
+                game_id: "default-valorant".into(),
+                exe_path: "/opt/valorant/game.exe".into(),
+                working_dir: None,
+                launch_args: None,
+            })
+            .await
+            .unwrap();
+        // Unknown/unconfigured selected game id still blocks completion.
+        let err = handler
+            .setup_complete(&SetupCompleteParams {
+                game_ids: Some(vec!["default-valorant".into(), "default-cs2".into()]),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "setup_incomplete");
+        // Invalid ids are rejected as invalid_request.
+        let err = handler
+            .setup_complete(&SetupCompleteParams {
+                game_ids: Some(vec!["bad id".into()]),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+
+        let completed = handler
+            .setup_complete(&SetupCompleteParams {
+                game_ids: Some(vec!["default-valorant".into()]),
+            })
+            .await
+            .unwrap();
+        assert!(completed.completed);
+        assert!(lock_store(&store).setup_completed().unwrap());
+        assert!(!handler.get_setup_state().await.unwrap().needs_setup);
+        let status = handler.get_status().unwrap();
+        assert!(status.setup_completed);
+        assert!(!status.needs_setup);
+        // Idempotent re-run.
+        let again = handler
+            .setup_complete(&SetupCompleteParams::default())
+            .await
+            .unwrap();
+        assert!(again.completed);
+        {
+            let guard = lock_store(&store);
+            assert!(guard.setup_completed().unwrap());
+            let completed_events = guard
+                .journal_rows()
+                .unwrap()
+                .into_iter()
+                .filter(|j| j.event_type == "setup.completed")
+                .count();
+            assert!(completed_events >= 1);
+            assert!(guard
+                .journal_rows()
+                .unwrap()
+                .iter()
+                .all(|j| !j.details_json.contains("/opt/valorant")));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_games_filters_to_added_paths_and_sync_preserves_local_paths_and_updates_cafe_name(
+    ) {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+
+        let with_path = GAME_1;
+        let without_path = GAME_2;
+        let mut me = make_me("available", 0, &[]);
+        me.pc.games.push(GameAssignment {
+            pc_id: uuid(PC_ID),
+            game_id: uuid(with_path),
+            name: "With Path".into(),
+            artwork_url: None,
+            description: None,
+            enabled: true,
+            exe_path: Some("C:\\Server\\with.exe".into()),
+            launch_args: None,
+            working_dir: None,
+            is_installed: true,
+            updated_at: None,
+        });
+        me.pc.games.push(GameAssignment {
+            pc_id: uuid(PC_ID),
+            game_id: uuid(without_path),
+            name: "No Path".into(),
+            artwork_url: None,
+            description: None,
+            enabled: true,
+            exe_path: None,
+            launch_args: None,
+            working_dir: None,
+            is_installed: false,
+            updated_at: None,
+        });
+        api.push_me(Ok(me.clone()));
+        connect(&handler, "neon-arcade").await.unwrap();
+
+        // Only the panel game with an effective exe path is listed.
+        let list = handler.list_games().unwrap();
+        assert_eq!(list.games.len(), 1);
+        assert_eq!(list.games[0].game_id, with_path);
+        assert_eq!(list.games[0].health, ggclient_ipc::GameHealth::Unknown);
+        let serialized = serde_json::to_string(&list).unwrap();
+        assert!(!serialized.contains("with.exe"));
+        assert!(!serialized.contains("C:\\\\Server"));
+
+        // Setup saves a device path locally for this panel game.
+        api.push_install(Ok(GameInstallationResponse {
+            game_id: with_path.into(),
+            installation_id: "inst-with".into(),
+            accepted: true,
+            path_source: Some("device".into()),
+        }));
+        handler
+            .setup_set_game_path(&SetupSetGamePathParams {
+                game_id: with_path.into(),
+                exe_path: "D:\\Local\\Override\\with.exe".into(),
+                working_dir: Some("D:\\Local\\Override".into()),
+                launch_args: Some("--keep".into()),
+            })
+            .await
+            .unwrap();
+
+        // Sync returns the same games with exe_path null and a renamed café.
+        let mut renamed = me;
+        renamed.tenant.as_mut().unwrap().name = "Neon Arcade Renamed".into();
+        for game in &mut renamed.pc.games {
+            game.exe_path = None;
+            game.launch_args = None;
+            game.working_dir = None;
+        }
+        api.push_me(Ok(renamed));
+        let report = sync_once(api.as_ref(), &store, &config, clock.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(report.assignments, 2);
+        {
+            let guard = lock_store(&store);
+            let assignments = guard.game_assignments(PC_ID).unwrap();
+            let row = assignments.iter().find(|g| g.game_id == with_path).unwrap();
+            assert_eq!(
+                row.exe_path.as_deref(),
+                Some("D:\\Local\\Override\\with.exe")
+            );
+            assert_eq!(row.launch_args.as_deref(), Some("--keep"));
+            assert_eq!(row.working_dir.as_deref(), Some("D:\\Local\\Override"));
+            let no_path = assignments
+                .iter()
+                .find(|g| g.game_id == without_path)
+                .unwrap();
+            assert!(no_path.exe_path.is_none());
+            let cache = guard.workspace_cache().unwrap().unwrap();
+            assert_eq!(cache.tenant_name.as_deref(), Some("Neon Arcade Renamed"));
+            let journal = guard.journal_rows().unwrap();
+            assert!(journal
+                .iter()
+                .any(|j| j.event_type == "sync.applied" && j.details_json.contains("assignments")));
+            assert!(journal
+                .iter()
+                .all(|j| !j.details_json.contains("Override")
+                    && !j.details_json.contains("with.exe")));
+        }
+        // The local path survives sync and café name updates in status/list.
+        let list = handler.list_games().unwrap();
+        assert_eq!(list.games.len(), 1);
+        assert_eq!(list.games[0].game_id, with_path);
+        let status = handler.get_status().unwrap();
+        assert_eq!(status.workspace_name, "Neon Arcade Renamed");
+    }
+
+    #[tokio::test]
+    async fn status_cafe_name_falls_back_only_when_tenant_name_is_unknown() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        api.push_me(Ok(no_tenant_me()));
+        provision(
+            &store,
+            api.as_ref(),
+            config.as_ref(),
+            TOKEN.as_bytes(),
+            protector.as_ref(),
+            clock.as_ref(),
+        )
+        .await
+        .unwrap();
+        let handler = setup_handler(&store, &config, &protector, &clock, None, true);
+        let status = handler.get_status().unwrap();
+        assert_eq!(status.workspace_name, "GGDesk Station");
+        // Queue-handler uses the same store: setup state has no cached workspace.
+        let state = handler.get_setup_state().await.unwrap();
+        assert!(state.needs_setup);
+        assert_eq!(state.workspace.unwrap().name, None);
+    }
+
+    #[tokio::test]
+    async fn setup_get_games_from_http_client_after_connect_uses_stored_token() {
+        // Direct dispatch-level check of get_setup_state over the IPC allowlist
+        // with a fake handler covers validation; here ensure the real handler
+        // works when driven through the async dispatcher.
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+        api.push_me(Ok(make_me("available", 0, &[])));
+        api.push_workspace(Ok(workspace_response(vec![])));
+        let resp = ggclient_ipc::dispatch_request_async(
+            &handler,
+            Request {
+                id: "state".into(),
+                method: "get_setup_state".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(resp.ok, "{:?}", resp.error);
+        let result = resp.result.unwrap();
+        assert_eq!(result["needs_setup"], true);
+        assert_eq!(result["workspace"], serde_json::Value::Null);
+        assert_eq!(result["games"], json!([]));
+
+        let connected = ggclient_ipc::dispatch_request_async(
+            &handler,
+            Request {
+                id: "connect".into(),
+                method: "setup_connect_workspace".into(),
+                params: json!({"workspace_slug": "neon-arcade", "device_token": TOKEN}),
+            },
+        )
+        .await;
+        assert!(connected.ok, "{:?}", connected.error);
+        assert_eq!(
+            connected.result.unwrap()["workspace"]["name"],
+            "Neon Arcade"
+        );
+
+        let games = ggclient_ipc::dispatch_request_async(
+            &handler,
+            Request {
+                id: "games".into(),
+                method: "get_setup_games".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(games.ok, "{:?}", games.error);
+        assert_eq!(games.result.unwrap()["games"].as_array().unwrap().len(), 6);
+
+        let path = ggclient_ipc::dispatch_request_async(
+            &handler,
+            Request {
+                id: "path".into(),
+                method: "setup_set_game_path".into(),
+                params: json!({"game_id": "default-valorant", "exe_path": "/opt/valorant/game.exe"}),
+            },
+        )
+        .await;
+        assert!(path.ok, "{:?}", path.error);
+        let path_result = path.result.unwrap();
+        assert_eq!(path_result["saved"], true);
+        assert_eq!(path_result["path_source"], "local");
+        assert!(!path_result.to_string().contains("/opt/valorant"));
+
+        let complete = ggclient_ipc::dispatch_request_async(
+            &handler,
+            Request {
+                id: "complete".into(),
+                method: "setup_complete".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(complete.ok, "{:?}", complete.error);
+        assert_eq!(complete.result.unwrap()["completed"], true);
+
+        let list = ggclient_ipc::dispatch_request_async(
+            &handler,
+            Request {
+                id: "list".into(),
+                method: "list_games".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+        assert!(list.ok, "{:?}", list.error);
+        let list_result = list.result.unwrap();
+        let games = list_result["games"].as_array().unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0]["game_id"], "default-valorant");
+        assert!(!list_result.to_string().contains("/opt/valorant"));
+    }
 }

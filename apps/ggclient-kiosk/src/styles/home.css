@@ -89,13 +89,20 @@
   flex: 1 1 auto;
 }
 
-.topbar .brand__name {
+/* Café name: plain words only (no logo icon/tile), truncated gracefully. */
+.topbar__cafe {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: clamp(140px, 18vw, 240px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: clamp(16px, 1.7vw, 21px);
+  font-weight: 720;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  color: #ffffff;
   text-shadow: 0 2px 14px rgba(0, 0, 0, 0.6);
-}
-
-.topbar .brand__mark {
-  box-shadow: 0 6px 16px -6px rgba(0, 0, 0, 0.6);
-  border-radius: 10px;
 }
 
 .topbar__right {
@@ -661,8 +668,16 @@
     padding: 16px 20px;
   }
 
+  .topbar__left {
+    gap: 10px;
+  }
+
+  .topbar__cafe {
+    max-width: 140px;
+  }
+
   .station__name {
-    max-width: 170px;
+    max-width: 150px;
   }
 
   .kiosk__main {

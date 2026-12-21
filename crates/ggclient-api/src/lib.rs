@@ -118,11 +118,118 @@ pub struct DeviceCommand {
     pub result: Option<Value>,
 }
 
+/// Tenant/café identity returned by `GET /device/me` and `/device/workspace`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TenantInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct BranchInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceMeResponse {
     pub pc: PcSnapshot,
     #[serde(default)]
     pub pending_commands: Vec<DeviceCommand>,
+    /// Café/workspace summary; optional for compatibility with older fakes.
+    #[serde(default)]
+    pub tenant: Option<TenantInfo>,
+    #[serde(default)]
+    pub branch: Option<BranchInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspacePc {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceGame {
+    #[serde(default)]
+    pub game_id: String,
+    #[serde(default)]
+    pub installation_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub launch_args: Option<String>,
+    #[serde(default)]
+    pub path_source: Option<String>,
+}
+
+/// Response from `GET /device/workspace`: café metadata, station identity and
+/// panel-assigned games with effective installation paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceResponse {
+    #[serde(default)]
+    pub tenant: TenantInfo,
+    #[serde(default)]
+    pub branch: BranchInfo,
+    #[serde(default)]
+    pub pc: Option<WorkspacePc>,
+    #[serde(default)]
+    pub games: Vec<WorkspaceGame>,
+}
+
+/// Request body for `PUT /device/games/{game_id}/installation`. `Debug` never
+/// prints the executable path or working directory.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameInstallationRequest {
+    pub exe_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_args: Option<String>,
+}
+
+impl fmt::Debug for GameInstallationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GameInstallationRequest")
+            .field("exe_path", &"<redacted>")
+            .field("working_dir", &"<redacted>")
+            .field("launch_args", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameInstallationResponse {
+    #[serde(default)]
+    pub game_id: String,
+    #[serde(default)]
+    pub installation_id: String,
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(default)]
+    pub path_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -441,6 +548,26 @@ pub trait DeviceApi: Send + Sync {
             message: "maintenance_event is not supported by this API client".to_string(),
         })
     }
+
+    /// Loads `GET /device/workspace` (café metadata, station and panel games).
+    /// Default rejects so existing test fakes remain source-compatible.
+    async fn workspace(&self) -> Result<WorkspaceResponse, ApiError> {
+        Err(ApiError::Config {
+            message: "workspace is not supported by this API client".to_string(),
+        })
+    }
+
+    /// Reports a device-observed game executable path via
+    /// `PUT /device/games/{game_id}/installation`.
+    async fn report_game_installation(
+        &self,
+        _game_id: &str,
+        _request: GameInstallationRequest,
+    ) -> Result<GameInstallationResponse, ApiError> {
+        Err(ApiError::Config {
+            message: "report_game_installation is not supported by this API client".to_string(),
+        })
+    }
 }
 
 /// HTTP implementation backed by `reqwest` with rustls.
@@ -626,6 +753,28 @@ impl DeviceApi for HttpDeviceApi {
     ) -> Result<MaintenanceEventResponse, ApiError> {
         self.send_staff_json(self.device_url("maintenance-event"), &request)
             .await
+    }
+
+    async fn workspace(&self) -> Result<WorkspaceResponse, ApiError> {
+        self.send_json::<Value, WorkspaceResponse>(
+            reqwest::Method::GET,
+            self.device_url("workspace"),
+            None,
+        )
+        .await
+    }
+
+    async fn report_game_installation(
+        &self,
+        game_id: &str,
+        request: GameInstallationRequest,
+    ) -> Result<GameInstallationResponse, ApiError> {
+        self.send_json(
+            reqwest::Method::PUT,
+            self.device_url(&format!("games/{game_id}/installation")),
+            Some(&request),
+        )
+        .await
     }
 }
 
@@ -1201,5 +1350,158 @@ mod tests {
             }
         );
         assert!(!debug.contains("leaky-password"));
+    }
+
+    #[tokio::test]
+    async fn me_parses_tenant_and_branch_and_missing_fields_default() {
+        let (_s, api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                format!(
+                    r#"{{"pc":{PC_JSON},"pending_commands":[],"tenant":{{"id":"22222222-2222-4222-8222-222222222222","name":"Neon Arcade","slug":"neon-arcade","currency":"USD","timezone":"Asia/Kolkata"}},"branch":{{"id":"33333333-3333-4333-8333-333333333333","name":"Downtown"}}}}"#
+                ),
+            )
+        }));
+        let me = api.me().await.expect("me");
+        let tenant = me.tenant.expect("tenant");
+        assert_eq!(tenant.name, "Neon Arcade");
+        assert_eq!(tenant.slug, "neon-arcade");
+        assert_eq!(tenant.currency.as_deref(), Some("USD"));
+        assert_eq!(tenant.timezone.as_deref(), Some("Asia/Kolkata"));
+        assert_eq!(me.branch.unwrap().name, "Downtown");
+
+        // Older payload without tenant/branch still parses.
+        let (_s2, api2) = api_with(Box::new(|_| {
+            (
+                200,
+                vec![],
+                format!(r#"{{"pc":{PC_JSON},"pending_commands":[]}}"#),
+            )
+        }));
+        let me2 = api2.me().await.expect("me legacy");
+        assert!(me2.tenant.is_none());
+        assert!(me2.branch.is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_get_parses_tenant_pc_and_games() {
+        let (server, api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                r#"{
+                  "tenant":{"id":"22222222-2222-4222-8222-222222222222","name":"Neon Arcade","slug":"neon-arcade","currency":"USD","timezone":"UTC"},
+                  "branch":{"id":"33333333-3333-4333-8333-333333333333","name":"Downtown"},
+                  "pc":{"id":"11111111-1111-4111-8111-111111111111","name":"Station 04"},
+                  "games":[
+                    {"game_id":"44444444-4444-4444-8444-000000000001","installation_id":"66666666-6666-4666-8666-000000000001","name":"Valorant","artwork_url":"https://cdn.example/v.png","description":"Tactical","enabled":true,"exe_path":"C:\\Games\\valorant.exe","working_dir":"C:\\Games","launch_args":"-fullscreen","path_source":"panel"},
+                    {"game_id":"44444444-4444-4444-8444-000000000002","installation_id":"66666666-6666-4666-8666-000000000002","name":"No path","artwork_url":null,"description":null,"enabled":false,"exe_path":null,"working_dir":null,"launch_args":null,"path_source":null}
+                  ]
+                }"#
+                .to_string(),
+            )
+        }));
+        let workspace = api.workspace().await.expect("workspace");
+        assert_eq!(workspace.tenant.name, "Neon Arcade");
+        assert_eq!(workspace.branch.name, "Downtown");
+        assert_eq!(workspace.pc.unwrap().name, "Station 04");
+        assert_eq!(workspace.games.len(), 2);
+        assert_eq!(workspace.games[0].name, "Valorant");
+        assert_eq!(workspace.games[0].path_source.as_deref(), Some("panel"));
+        assert_eq!(workspace.games[0].working_dir.as_deref(), Some("C:\\Games"));
+        assert!(!workspace.games[1].enabled);
+        assert!(workspace.games[1].exe_path.is_none());
+
+        let captured = server.captured.lock().unwrap();
+        assert_eq!(captured[0].method, "GET");
+        assert_eq!(captured[0].path, "/api/v1/device/workspace");
+        assert_eq!(captured[0].token.as_deref(), Some("ggdev_secret_token"));
+        assert!(captured[0].body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn report_game_installation_puts_path_and_maps_contract_errors() {
+        let (server, api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                r#"{"game_id":"44444444-4444-4444-8444-000000000001","installation_id":"66666666-6666-4666-8666-000000000001","accepted":true,"path_source":"device"}"#.to_string(),
+            )
+        }));
+        let request = GameInstallationRequest {
+            exe_path: "D:\\Arcade\\Valorant\\valorant.exe".into(),
+            working_dir: Some("D:\\Arcade\\Valorant".into()),
+            launch_args: Some("-fullscreen".into()),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("valorant.exe"));
+        assert!(!debug.contains("D:\\Arcade"));
+        assert!(debug.contains("redacted"));
+        let resp = api
+            .report_game_installation("44444444-4444-4444-8444-000000000001", request)
+            .await
+            .expect("report installation");
+        assert!(resp.accepted);
+        assert_eq!(resp.path_source.as_deref(), Some("device"));
+        assert_eq!(resp.game_id, "44444444-4444-4444-8444-000000000001");
+        {
+            let captured = server.captured.lock().unwrap();
+            assert_eq!(captured[0].method, "PUT");
+            assert_eq!(
+                captured[0].path,
+                "/api/v1/device/games/44444444-4444-4444-8444-000000000001/installation"
+            );
+            let body: Value = serde_json::from_str(&captured[0].body).unwrap();
+            assert_eq!(body["exe_path"], "D:\\Arcade\\Valorant\\valorant.exe");
+            assert_eq!(body["working_dir"], "D:\\Arcade\\Valorant");
+            assert_eq!(body["launch_args"], "-fullscreen");
+        }
+
+        // 404 -> typed NotFound (game not assigned to this device).
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                404,
+                vec![],
+                r#"{"error":{"code":"not_found","message":"Game installation not found"}}"#
+                    .to_string(),
+            )
+        }));
+        let err = api
+            .report_game_installation(
+                "44444444-4444-4444-8444-000000000001",
+                GameInstallationRequest {
+                    exe_path: "/opt/game.exe".into(),
+                    working_dir: None,
+                    launch_args: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::NotFound { ref code, .. } if code == "not_found"));
+        assert!(err.is_not_found());
+
+        // 422 -> typed Validation.
+        let (_s, api) = api_with(Box::new(|_| {
+            (
+                422,
+                vec![],
+                r#"{"error":{"code":"invalid_path","message":"Path is invalid"}}"#.to_string(),
+            )
+        }));
+        let err = api
+            .report_game_installation(
+                "44444444-4444-4444-8444-000000000001",
+                GameInstallationRequest {
+                    exe_path: "relative.exe".into(),
+                    working_dir: None,
+                    launch_args: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::Validation { status: 422, ref code, .. } if code == "invalid_path")
+        );
     }
 }

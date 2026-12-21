@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, V1_SCHEMA, V2_SCHEMA};
+use crate::migrations::{CURRENT_SCHEMA_VERSION, V1_SCHEMA, V2_SCHEMA, V3_SCHEMA};
 use crate::protector::SecretProtector;
 
 pub const DB_FILENAME: &str = "agent.db";
@@ -161,6 +161,112 @@ pub struct JournalRecord {
     pub entity_id: Option<String>,
     pub details_json: String,
     pub created_at: String,
+}
+
+/// Cached tenant/branch/PC identity learned during provisioning, sync or a
+/// successful workspace connection. Used for the café name and setup state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceCacheRecord {
+    pub tenant_slug: Option<String>,
+    pub tenant_name: Option<String>,
+    pub branch_name: Option<String>,
+    pub pc_name: Option<String>,
+    pub updated_at: String,
+}
+
+/// Locally remembered executable path for a game (panel-assigned or local).
+/// Never exposed over IPC or written to logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GamePathRecord {
+    pub game_id: String,
+    pub exe_path: String,
+    pub working_dir: Option<String>,
+    pub launch_args: Option<String>,
+    pub path_source: String,
+    pub updated_at: String,
+}
+
+/// Metadata for a locally configured/default game template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalGameRecord {
+    pub game_id: String,
+    pub installation_id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalGameInput {
+    pub game_id: String,
+    pub installation_id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub updated_at: String,
+}
+
+/// Cached game entry returned by `GET /device/workspace` (panel metadata).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceGameRecord {
+    pub game_id: String,
+    pub installation_id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub exe_path: Option<String>,
+    pub working_dir: Option<String>,
+    pub launch_args: Option<String>,
+    pub path_source: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceGameInput {
+    pub game_id: String,
+    pub installation_id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub exe_path: Option<String>,
+    pub working_dir: Option<String>,
+    pub launch_args: Option<String>,
+    pub path_source: Option<String>,
+}
+
+fn clean_optional(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// The unified, kiosk-safe view of a game after merging panel assignment
+/// metadata, cached workspace data, local paths and local template entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveGameRecord {
+    pub game_id: String,
+    pub installation_id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub exe_path: Option<String>,
+    pub working_dir: Option<String>,
+    pub launch_args: Option<String>,
+    pub path_source: Option<String>,
+    pub health_status: String,
+}
+
+impl EffectiveGameRecord {
+    pub fn path_added(&self) -> bool {
+        self.exe_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|path| !path.is_empty())
+    }
 }
 
 /// Persisted lockdown/maintenance state (schema v2). This record deliberately
@@ -376,6 +482,13 @@ impl StateStore {
             let tx = conn.transaction()?;
             tx.execute_batch(V2_SCHEMA)?;
             tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
+        }
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 3 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(V3_SCHEMA)?;
+            tx.pragma_update(None, "user_version", 3)?;
             tx.commit()?;
         }
         Ok(())
@@ -668,9 +781,24 @@ impl StateStore {
                     artwork_url = excluded.artwork_url,
                     description = excluded.description,
                     enabled = excluded.enabled,
-                    exe_path = excluded.exe_path,
-                    launch_args = excluded.launch_args,
-                    working_dir = excluded.working_dir,
+                    exe_path = COALESCE(
+                        (SELECT exe_path FROM game_paths
+                         WHERE game_id = excluded.game_id
+                           AND path_source IN ('device', 'local')),
+                        excluded.exe_path
+                    ),
+                    launch_args = COALESCE(
+                        (SELECT launch_args FROM game_paths
+                         WHERE game_id = excluded.game_id
+                           AND path_source IN ('device', 'local')),
+                        excluded.launch_args
+                    ),
+                    working_dir = COALESCE(
+                        (SELECT working_dir FROM game_paths
+                         WHERE game_id = excluded.game_id
+                           AND path_source IN ('device', 'local')),
+                        excluded.working_dir
+                    ),
                     is_installed_server = excluded.is_installed_server",
                 params![
                     game.pc_id,
@@ -687,6 +815,28 @@ impl StateStore {
                 ],
             )?;
         }
+        // Local/device-saved paths always win over the sync snapshot so a
+        // staff-entered path survives server refreshes that omit exe_path.
+        tx.execute(
+            "UPDATE game_assignments
+             SET exe_path = COALESCE(
+                     (SELECT exe_path FROM game_paths
+                      WHERE game_paths.game_id = game_assignments.game_id
+                        AND path_source IN ('device', 'local')),
+                     exe_path),
+                 launch_args = COALESCE(
+                     (SELECT launch_args FROM game_paths
+                      WHERE game_paths.game_id = game_assignments.game_id
+                        AND path_source IN ('device', 'local')),
+                     launch_args),
+                 working_dir = COALESCE(
+                     (SELECT working_dir FROM game_paths
+                      WHERE game_paths.game_id = game_assignments.game_id
+                        AND path_source IN ('device', 'local')),
+                     working_dir)
+             WHERE pc_id = ?1",
+            params![pc_id],
+        )?;
         // Remove assignments no longer present in the server snapshot.
         let all_existing: Vec<String> = existing.into_iter().map(|(gid, _)| gid).collect();
         for gid in all_existing {
@@ -793,6 +943,472 @@ impl StateStore {
             params![pc_id],
             |r| r.get(0),
         )?)
+    }
+
+    // ---- Workspace cache, setup state and local game paths (schema v3) ----
+
+    /// Returns the cached workspace/café identity, if anything was learned yet.
+    pub fn workspace_cache(&self) -> Result<Option<WorkspaceCacheRecord>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT tenant_slug, tenant_name, branch_name, pc_name, updated_at
+                 FROM workspace_cache WHERE singleton = 1",
+                [],
+                |r| {
+                    Ok(WorkspaceCacheRecord {
+                        tenant_slug: r.get(0)?,
+                        tenant_name: r.get(1)?,
+                        branch_name: r.get(2)?,
+                        pc_name: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Updates the cached workspace/café identity. `None` values keep whatever
+    /// was previously cached so a later partial sync cannot erase the name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_workspace_cache(
+        &mut self,
+        tenant_slug: Option<&str>,
+        tenant_name: Option<&str>,
+        branch_name: Option<&str>,
+        pc_name: Option<&str>,
+        updated_at: &str,
+    ) -> Result<WorkspaceCacheRecord, StorageError> {
+        let slug = clean_optional(tenant_slug);
+        let name = clean_optional(tenant_name);
+        let branch = clean_optional(branch_name);
+        let pc = clean_optional(pc_name);
+        self.conn.execute(
+            "INSERT INTO workspace_cache (singleton, tenant_slug, tenant_name, branch_name, pc_name, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(singleton) DO UPDATE SET
+                tenant_slug = COALESCE(excluded.tenant_slug, workspace_cache.tenant_slug),
+                tenant_name = COALESCE(excluded.tenant_name, workspace_cache.tenant_name),
+                branch_name = COALESCE(excluded.branch_name, workspace_cache.branch_name),
+                pc_name = COALESCE(excluded.pc_name, workspace_cache.pc_name),
+                updated_at = excluded.updated_at",
+            params![slug, name, branch, pc, updated_at],
+        )?;
+        self.workspace_cache()?
+            .ok_or_else(|| StorageError::Corrupt("workspace cache update failed".into()))
+    }
+
+    /// Whether staff finished the first-run setup wizard at least once.
+    pub fn setup_completed(&self) -> Result<bool, StorageError> {
+        Ok(Self::get_meta_from(&self.conn, "setup_completed")?.as_deref() == Some("true"))
+    }
+
+    /// Persists the completed setup flag idempotently.
+    pub fn mark_setup_completed(&mut self, at: &str) -> Result<(), StorageError> {
+        self.set_meta("setup_completed", "true")?;
+        self.set_meta("setup_completed_at", at)?;
+        Ok(())
+    }
+
+    /// Saves (or replaces) the locally remembered executable path for a game.
+    /// `path_source` is one of `panel`, `local` or `device`.
+    pub fn save_game_path(
+        &mut self,
+        game_id: &str,
+        exe_path: &str,
+        working_dir: Option<&str>,
+        launch_args: Option<&str>,
+        path_source: &str,
+        updated_at: &str,
+    ) -> Result<GamePathRecord, StorageError> {
+        if !matches!(path_source, "panel" | "local" | "device") {
+            return Err(StorageError::InvalidInput(format!(
+                "unsupported path source '{path_source}'"
+            )));
+        }
+        if game_id.trim().is_empty() || exe_path.trim().is_empty() {
+            return Err(StorageError::InvalidInput(
+                "game_id and exe_path must not be empty".into(),
+            ));
+        }
+        let working_dir = clean_optional(working_dir);
+        let launch_args = clean_optional(launch_args);
+        self.conn.execute(
+            "INSERT INTO game_paths (game_id, exe_path, working_dir, launch_args, path_source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(game_id) DO UPDATE SET
+                exe_path = excluded.exe_path,
+                working_dir = excluded.working_dir,
+                launch_args = excluded.launch_args,
+                path_source = excluded.path_source,
+                updated_at = excluded.updated_at",
+            params![game_id, exe_path, working_dir, launch_args, path_source, updated_at],
+        )?;
+        Ok(GamePathRecord {
+            game_id: game_id.to_string(),
+            exe_path: exe_path.to_string(),
+            working_dir: working_dir.map(ToString::to_string),
+            launch_args: launch_args.map(ToString::to_string),
+            path_source: path_source.to_string(),
+            updated_at: updated_at.to_string(),
+        })
+    }
+
+    pub fn game_path(&self, game_id: &str) -> Result<Option<GamePathRecord>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT game_id, exe_path, working_dir, launch_args, path_source, updated_at
+                 FROM game_paths WHERE game_id = ?1",
+                params![game_id],
+                |r| {
+                    Ok(GamePathRecord {
+                        game_id: r.get(0)?,
+                        exe_path: r.get(1)?,
+                        working_dir: r.get(2)?,
+                        launch_args: r.get(3)?,
+                        path_source: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn game_paths(&self) -> Result<Vec<GamePathRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT game_id, exe_path, working_dir, launch_args, path_source, updated_at
+             FROM game_paths ORDER BY game_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GamePathRecord {
+                game_id: r.get(0)?,
+                exe_path: r.get(1)?,
+                working_dir: r.get(2)?,
+                launch_args: r.get(3)?,
+                path_source: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Saves metadata for a locally configured/default game entry.
+    pub fn upsert_local_game(&mut self, input: &LocalGameInput) -> Result<(), StorageError> {
+        if input.game_id.trim().is_empty() || input.installation_id.trim().is_empty() {
+            return Err(StorageError::InvalidInput(
+                "game_id and installation_id must not be empty".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO local_games (game_id, installation_id, name, artwork_url, description, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(game_id) DO UPDATE SET
+                installation_id = excluded.installation_id,
+                name = excluded.name,
+                artwork_url = excluded.artwork_url,
+                description = excluded.description,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at",
+            params![
+                input.game_id,
+                input.installation_id,
+                input.name,
+                input.artwork_url,
+                input.description,
+                input.enabled as i64,
+                input.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn local_game(&self, game_id: &str) -> Result<Option<LocalGameRecord>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT game_id, installation_id, name, artwork_url, description, enabled, updated_at
+                 FROM local_games WHERE game_id = ?1",
+                params![game_id],
+                |r| {
+                    Ok(LocalGameRecord {
+                        game_id: r.get(0)?,
+                        installation_id: r.get(1)?,
+                        name: r.get(2)?,
+                        artwork_url: r.get(3)?,
+                        description: r.get(4)?,
+                        enabled: r.get::<_, i64>(5)? != 0,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn local_games(&self) -> Result<Vec<LocalGameRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT game_id, installation_id, name, artwork_url, description, enabled, updated_at
+             FROM local_games ORDER BY name COLLATE NOCASE, game_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LocalGameRecord {
+                game_id: r.get(0)?,
+                installation_id: r.get(1)?,
+                name: r.get(2)?,
+                artwork_url: r.get(3)?,
+                description: r.get(4)?,
+                enabled: r.get::<_, i64>(5)? != 0,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Replaces the cached `/device/workspace` game list. Local `game_paths`
+    /// entries are untouched.
+    pub fn apply_workspace(
+        &mut self,
+        games: &[WorkspaceGameInput],
+        updated_at: &str,
+    ) -> Result<usize, StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM workspace_games", [])?;
+        for game in games {
+            let path_source = clean_optional(game.path_source.as_deref());
+            if let Some(source) = path_source {
+                if !matches!(source, "panel" | "device") {
+                    return Err(StorageError::InvalidInput(format!(
+                        "unsupported path source '{source}'"
+                    )));
+                }
+            }
+            tx.execute(
+                "INSERT INTO workspace_games (game_id, installation_id, name, artwork_url, description,
+                                              enabled, exe_path, working_dir, launch_args, path_source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(game_id) DO UPDATE SET
+                    installation_id = excluded.installation_id,
+                    name = excluded.name,
+                    artwork_url = excluded.artwork_url,
+                    description = excluded.description,
+                    enabled = excluded.enabled,
+                    exe_path = excluded.exe_path,
+                    working_dir = excluded.working_dir,
+                    launch_args = excluded.launch_args,
+                    path_source = excluded.path_source,
+                    updated_at = excluded.updated_at",
+                params![
+                    game.game_id,
+                    game.installation_id,
+                    game.name,
+                    game.artwork_url,
+                    game.description,
+                    game.enabled as i64,
+                    clean_optional(game.exe_path.as_deref()),
+                    clean_optional(game.working_dir.as_deref()),
+                    clean_optional(game.launch_args.as_deref()),
+                    path_source,
+                    updated_at,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(games.len())
+    }
+
+    pub fn workspace_games(&self) -> Result<Vec<WorkspaceGameRecord>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT game_id, installation_id, name, artwork_url, description, enabled,
+                    exe_path, working_dir, launch_args, path_source, updated_at
+             FROM workspace_games ORDER BY name COLLATE NOCASE, game_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WorkspaceGameRecord {
+                game_id: r.get(0)?,
+                installation_id: r.get(1)?,
+                name: r.get(2)?,
+                artwork_url: r.get(3)?,
+                description: r.get(4)?,
+                enabled: r.get::<_, i64>(5)? != 0,
+                exe_path: r.get(6)?,
+                working_dir: r.get(7)?,
+                launch_args: r.get(8)?,
+                path_source: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Merges panel assignments, cached workspace games, local paths and local
+    /// template entries into one effective view. Never exposed directly over
+    /// IPC; handlers strip executable paths first.
+    pub fn list_effective_games(
+        &self,
+        pc_id: &str,
+    ) -> Result<Vec<EffectiveGameRecord>, StorageError> {
+        use std::collections::HashMap;
+
+        let assignments = self.game_assignments(pc_id)?;
+        let workspace = self.workspace_games()?;
+        let locals = self.local_games()?;
+        let path_rows = self.game_paths()?;
+        let paths: HashMap<String, GamePathRecord> = path_rows
+            .into_iter()
+            .map(|row| (row.game_id.clone(), row))
+            .collect();
+
+        let mut ordered: Vec<String> = Vec::new();
+        let mut merged: HashMap<String, EffectiveGameRecord> = HashMap::new();
+        let mut workspace_by_id: HashMap<String, WorkspaceGameRecord> = HashMap::new();
+        for record in &workspace {
+            workspace_by_id.insert(record.game_id.clone(), record.clone());
+        }
+
+        for assignment in assignments {
+            let game_id = assignment.game_id.clone();
+            ordered.push(game_id.clone());
+            merged.insert(
+                game_id,
+                EffectiveGameRecord {
+                    game_id: assignment.game_id,
+                    installation_id: assignment.installation_id,
+                    name: assignment.name,
+                    artwork_url: assignment.artwork_url,
+                    description: assignment.description,
+                    enabled: assignment.enabled,
+                    exe_path: assignment.exe_path,
+                    working_dir: assignment.working_dir,
+                    launch_args: assignment.launch_args,
+                    path_source: None,
+                    health_status: assignment.health_status,
+                },
+            );
+        }
+
+        for record in &workspace {
+            let game_id = &record.game_id;
+            if let Some(existing) = merged.get_mut(game_id) {
+                // Workspace metadata is authoritative for panel games, while
+                // the assignment health check stays with the cached row.
+                existing.installation_id = record.installation_id.clone();
+                existing.name = record.name.clone();
+                existing.artwork_url = record.artwork_url.clone();
+                existing.description = record.description.clone();
+                existing.enabled = record.enabled;
+            } else {
+                ordered.push(game_id.clone());
+                merged.insert(
+                    game_id.clone(),
+                    EffectiveGameRecord {
+                        game_id: game_id.clone(),
+                        installation_id: record.installation_id.clone(),
+                        name: record.name.clone(),
+                        artwork_url: record.artwork_url.clone(),
+                        description: record.description.clone(),
+                        enabled: record.enabled,
+                        exe_path: record.exe_path.clone(),
+                        working_dir: record.working_dir.clone(),
+                        launch_args: record.launch_args.clone(),
+                        path_source: record.path_source.clone(),
+                        health_status: "unknown".to_string(),
+                    },
+                );
+            }
+        }
+
+        for local in &locals {
+            if !merged.contains_key(&local.game_id) {
+                ordered.push(local.game_id.clone());
+                merged.insert(
+                    local.game_id.clone(),
+                    EffectiveGameRecord {
+                        game_id: local.game_id.clone(),
+                        installation_id: local.installation_id.clone(),
+                        name: local.name.clone(),
+                        artwork_url: local.artwork_url.clone(),
+                        description: local.description.clone(),
+                        enabled: local.enabled,
+                        exe_path: None,
+                        working_dir: None,
+                        launch_args: None,
+                        path_source: None,
+                        health_status: "unknown".to_string(),
+                    },
+                );
+            }
+        }
+
+        let mut out = Vec::with_capacity(ordered.len());
+        for game_id in ordered {
+            let Some(mut record) = merged.remove(&game_id) else {
+                continue;
+            };
+            let workspace_record = workspace_by_id.get(&game_id);
+            // Panel-provided workspace path is used only when no local/device
+            // override exists.
+            if !matches!(
+                record.path_source.as_deref(),
+                Some("device") | Some("local")
+            ) {
+                if let Some(ws) = workspace_record {
+                    if clean_optional(ws.exe_path.as_deref()).is_some() {
+                        record.exe_path =
+                            clean_optional(ws.exe_path.as_deref()).map(ToString::to_string);
+                        record.path_source =
+                            ws.path_source.clone().or_else(|| Some("panel".to_string()));
+                    }
+                    if record.working_dir.is_none() {
+                        record.working_dir =
+                            clean_optional(ws.working_dir.as_deref()).map(ToString::to_string);
+                    }
+                    if record.launch_args.is_none() {
+                        record.launch_args =
+                            clean_optional(ws.launch_args.as_deref()).map(ToString::to_string);
+                    }
+                }
+            }
+            if let Some(path) = paths.get(&game_id) {
+                record.exe_path = Some(path.exe_path.clone());
+                if path.working_dir.is_some() {
+                    record.working_dir = path.working_dir.clone();
+                }
+                if path.launch_args.is_some() {
+                    record.launch_args = path.launch_args.clone();
+                }
+                record.path_source = Some(path.path_source.clone());
+            } else if clean_optional(record.exe_path.as_deref()).is_none() {
+                record.exe_path = None;
+                record.path_source = None;
+            } else if record.path_source.is_none() {
+                record.path_source = Some("panel".to_string());
+            }
+            out.push(record);
+        }
+        Ok(out)
+    }
+
+    pub fn effective_game(
+        &self,
+        pc_id: &str,
+        game_id: &str,
+    ) -> Result<Option<EffectiveGameRecord>, StorageError> {
+        Ok(self
+            .list_effective_games(pc_id)?
+            .into_iter()
+            .find(|record| record.game_id == game_id))
     }
 
     // ---- Commands and ack outbox ----
@@ -1228,7 +1844,7 @@ mod tests {
     fn fresh_database_migrates_and_generates_stable_installation_id() {
         let dir = tempdir().unwrap();
         let mut store = StateStore::open_in_dir(dir.path()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         assert!(store.recovered_from().is_none());
         let tables = store.table_names().unwrap();
         for expected in [
@@ -1243,6 +1859,10 @@ mod tests {
             "offline_events",
             "journal",
             "lockdown_state",
+            "workspace_cache",
+            "game_paths",
+            "local_games",
+            "workspace_games",
         ] {
             assert!(
                 tables.contains(&expected.to_string()),
@@ -1278,7 +1898,7 @@ mod tests {
                 .unwrap();
         }
         let store = StateStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         assert!(store.table_names().unwrap().contains(&"meta".to_string()));
         assert!(store
             .table_names()
@@ -1303,7 +1923,7 @@ mod tests {
             std::fs::read(broken).unwrap(),
             b"this is definitely not a sqlite database file"
         );
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         assert!(store.provisioning().unwrap().is_none());
     }
 
@@ -1582,5 +2202,268 @@ mod tests {
             rows[0].health_checked_at.as_deref(),
             Some("2026-12-20T10:00:04Z")
         );
+    }
+
+    #[test]
+    fn v2_database_upgrades_to_v3_preserving_existing_data() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join(DB_FILENAME);
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(crate::migrations::V1_SCHEMA).unwrap();
+            conn.execute_batch(crate::migrations::V2_SCHEMA).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('installation_id', 'legacy-install')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO provisioning (singleton, pc_id, tenant_id, branch_id, pc_name, api_base_url,
+                                           token_ciphertext, token_fingerprint, provisioned_at, last_validated_at)
+                 VALUES (1, 'pc-1', 'tenant-1', 'branch-1', 'PC', 'http://127.0.0.1', X'00', 'fp', 't', 't')",
+                [],
+            )
+            .unwrap();
+        }
+        let mut store = StateStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.installation_id(), "legacy-install");
+        assert_eq!(store.provisioning().unwrap().unwrap().pc_name, "PC");
+        assert!(store.workspace_cache().unwrap().is_none());
+        assert!(!store.setup_completed().unwrap());
+        store
+            .update_workspace_cache(
+                Some("neon"),
+                Some("Neon Arcade"),
+                None,
+                None,
+                "2026-12-21T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .workspace_cache()
+                .unwrap()
+                .unwrap()
+                .tenant_name
+                .as_deref(),
+            Some("Neon Arcade")
+        );
+    }
+
+    #[test]
+    fn workspace_cache_update_preserves_existing_values_on_partial_update() {
+        let dir = tempdir().unwrap();
+        let mut store = StateStore::open_in_dir(dir.path()).unwrap();
+        store
+            .update_workspace_cache(
+                Some("neon-arcade"),
+                Some("Neon Arcade"),
+                Some("Downtown"),
+                Some("Station 04"),
+                "2026-12-21T00:00:00Z",
+            )
+            .unwrap();
+        store
+            .update_workspace_cache(
+                None,
+                Some("Neon Arcade Renamed"),
+                None,
+                None,
+                "2026-12-21T01:00:00Z",
+            )
+            .unwrap();
+        let cached = store.workspace_cache().unwrap().unwrap();
+        assert_eq!(cached.tenant_slug.as_deref(), Some("neon-arcade"));
+        assert_eq!(cached.tenant_name.as_deref(), Some("Neon Arcade Renamed"));
+        assert_eq!(cached.branch_name.as_deref(), Some("Downtown"));
+        assert_eq!(cached.pc_name.as_deref(), Some("Station 04"));
+        store.mark_setup_completed("2026-12-21T02:00:00Z").unwrap();
+        assert!(store.setup_completed().unwrap());
+        store.mark_setup_completed("2026-12-21T03:00:00Z").unwrap();
+        assert!(store.setup_completed().unwrap());
+    }
+
+    #[test]
+    fn apply_sync_preserves_locally_saved_paths_and_effective_view_filters() {
+        let dir = tempdir().unwrap();
+        let mut store = StateStore::open_in_dir(dir.path()).unwrap();
+        let pc_id = "11111111-1111-4111-8111-111111111111";
+        let g1 = "44444444-4444-4444-8444-000000000001";
+        let g2 = "44444444-4444-4444-8444-000000000002";
+        let g3 = "default-valorant";
+        let server_game = |game_id: &str, name: &str, exe: Option<&str>| GameAssignmentInput {
+            pc_id: pc_id.into(),
+            game_id: game_id.into(),
+            name: name.into(),
+            artwork_url: None,
+            description: None,
+            enabled: true,
+            exe_path: exe.map(ToString::to_string),
+            launch_args: Some("--server-arg".into()),
+            working_dir: Some("C:\\Server".into()),
+            is_installed: true,
+        };
+        store
+            .apply_sync(
+                pc_id,
+                "{}",
+                Some("available"),
+                None,
+                "2026-12-21T00:00:00Z",
+                &[
+                    server_game(g1, "No Path", None),
+                    server_game(g2, "Panel Path", Some("C:\\Panel\\g2.exe")),
+                ],
+                &[],
+            )
+            .unwrap();
+        store
+            .save_game_path(
+                g1,
+                "D:\\Local\\g1.exe",
+                Some("D:\\Local"),
+                Some("--custom"),
+                "device",
+                "2026-12-21T00:01:00Z",
+            )
+            .unwrap();
+        store
+            .save_game_path(
+                g3,
+                "/opt/games/valorant",
+                None,
+                None,
+                "local",
+                "2026-12-21T00:02:00Z",
+            )
+            .unwrap();
+        store
+            .upsert_local_game(&LocalGameInput {
+                game_id: g3.into(),
+                installation_id: "inst-default-valorant".into(),
+                name: "Valorant".into(),
+                artwork_url: None,
+                description: Some("Tactical shooter".into()),
+                enabled: true,
+                updated_at: "2026-12-21T00:02:00Z".into(),
+            })
+            .unwrap();
+
+        // Re-sync omits the local path: it must survive and win.
+        store
+            .apply_sync(
+                pc_id,
+                "{}",
+                Some("available"),
+                None,
+                "2026-12-21T00:03:00Z",
+                &[
+                    server_game(g1, "No Path", None),
+                    server_game(g2, "Panel Path", None),
+                ],
+                &[],
+            )
+            .unwrap();
+        let assignments = store.game_assignments(pc_id).unwrap();
+        let row1 = assignments.iter().find(|g| g.game_id == g1).unwrap();
+        assert_eq!(row1.exe_path.as_deref(), Some("D:\\Local\\g1.exe"));
+        assert_eq!(row1.launch_args.as_deref(), Some("--custom"));
+        // Panel path disappears when server clears it and no local override exists.
+        let row2 = assignments.iter().find(|g| g.game_id == g2).unwrap();
+        assert_eq!(row2.exe_path, None);
+
+        let effective = store.list_effective_games(pc_id).unwrap();
+        assert_eq!(effective.len(), 3);
+        let find = |id: &str| effective.iter().find(|g| g.game_id == id).unwrap();
+        assert!(find(g1).path_added());
+        assert_eq!(find(g1).path_source.as_deref(), Some("device"));
+        assert!(!find(g2).path_added());
+        assert_eq!(find(g3).path_source.as_deref(), Some("local"));
+        assert_eq!(find(g3).exe_path.as_deref(), Some("/opt/games/valorant"));
+        assert_eq!(find(g3).installation_id, "inst-default-valorant");
+        let found = store.effective_game(pc_id, g1).unwrap().unwrap();
+        assert_eq!(found.exe_path.as_deref(), Some("D:\\Local\\g1.exe"));
+        assert!(store.effective_game(pc_id, "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn apply_workspace_replaces_cache_and_effective_view_merges_panel_paths() {
+        let dir = tempdir().unwrap();
+        let mut store = StateStore::open_in_dir(dir.path()).unwrap();
+        let pc_id = "11111111-1111-4111-8111-111111111111";
+        let g1 = "44444444-4444-4444-8444-000000000001";
+        let g2 = "44444444-4444-4444-8444-000000000002";
+        let ws = |game_id: &str, exe: Option<&str>, source: Option<&str>| WorkspaceGameInput {
+            game_id: game_id.into(),
+            installation_id: format!("inst-{game_id}"),
+            name: format!("WS {game_id}"),
+            artwork_url: Some("https://cdn.example/art.png".into()),
+            description: Some("desc".into()),
+            enabled: true,
+            exe_path: exe.map(ToString::to_string),
+            working_dir: None,
+            launch_args: Some("--ws".into()),
+            path_source: source.map(ToString::to_string),
+        };
+        store
+            .apply_workspace(
+                &[
+                    ws(g1, Some("/panel/g1.exe"), Some("panel")),
+                    ws(g2, Some("/panel/g2.exe"), Some("panel")),
+                ],
+                "2026-12-21T00:00:00Z",
+            )
+            .unwrap();
+        // Local save overrides the panel path for g2.
+        store
+            .save_game_path(
+                g2,
+                "/local/g2.exe",
+                None,
+                Some("--local"),
+                "device",
+                "2026-12-21T00:01:00Z",
+            )
+            .unwrap();
+        let effective = store.list_effective_games(pc_id).unwrap();
+        assert_eq!(effective.len(), 2);
+        assert_eq!(
+            effective
+                .iter()
+                .find(|g| g.game_id == g1)
+                .unwrap()
+                .exe_path
+                .as_deref(),
+            Some("/panel/g1.exe")
+        );
+        assert_eq!(
+            effective
+                .iter()
+                .find(|g| g.game_id == g1)
+                .unwrap()
+                .path_source
+                .as_deref(),
+            Some("panel")
+        );
+        let g2row = effective.iter().find(|g| g.game_id == g2).unwrap();
+        assert_eq!(g2row.exe_path.as_deref(), Some("/local/g2.exe"));
+        assert_eq!(g2row.path_source.as_deref(), Some("device"));
+        assert_eq!(g2row.launch_args.as_deref(), Some("--local"));
+
+        // Replacing with an empty workspace clears cached panel games.
+        store.apply_workspace(&[], "2026-12-21T00:02:00Z").unwrap();
+        assert!(store.workspace_games().unwrap().is_empty());
+        assert!(store.game_path(g2).unwrap().is_some());
+        let err = store
+            .save_game_path(g1, "/x", None, None, "bogus", "2026-12-21T00:03:00Z")
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidInput(_)));
+        let err = store
+            .apply_workspace(&[ws(g1, None, Some("bogus"))], "2026-12-21T00:03:00Z")
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidInput(_)));
     }
 }

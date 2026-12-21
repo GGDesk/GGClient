@@ -23,8 +23,11 @@ use crate::{
     dispatch_request, dispatch_request_async, EndMaintenanceResult, GameHealth, GameSummary,
     GetLockdownStatusResult, GetStatusResult, IpcError, IpcHandler, LaunchGameParams,
     LaunchGameResult, ListGamesResult, LockdownApplyParams, LockdownApplyResult,
-    LockdownRemoveResult, LockdownStatusResult, MethodKind, PingResult, Request, StaffLockResult,
-    StaffUnlockParams, StaffUnlockResult, MAX_FRAME_BYTES,
+    LockdownRemoveResult, LockdownStatusResult, MethodKind, PingResult, Request,
+    SetupCompleteParams, SetupCompleteResult, SetupConnectParams, SetupConnectResult,
+    SetupConnectedWorkspace, SetupGamesResult, SetupSetGamePathParams, SetupSetGamePathResult,
+    SetupStateResult, SetupWorkspaceInfo, StaffLockResult, StaffUnlockParams, StaffUnlockResult,
+    MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
 use crate::{IpcTransportError, Response, ShutdownController};
@@ -59,6 +62,7 @@ impl FakeHandler {
     }
 }
 
+#[async_trait]
 impl IpcHandler for FakeHandler {
     fn agent_version(&self) -> String {
         "0.1.0-test".to_string()
@@ -90,6 +94,9 @@ impl IpcHandler for FakeHandler {
             api_reachable: true,
             games_cached: 2,
             pending_commands: 0,
+            workspace_name: "Neon Arcade".into(),
+            needs_setup: false,
+            setup_completed: true,
         })
     }
 
@@ -125,6 +132,53 @@ impl IpcHandler for FakeHandler {
             launched: true,
             game_id: params.game_id.clone(),
         })
+    }
+
+    async fn get_setup_state(&self) -> Result<SetupStateResult, IpcError> {
+        Ok(SetupStateResult {
+            needs_setup: false,
+            workspace: Some(SetupWorkspaceInfo {
+                slug: Some("neon-arcade".into()),
+                name: Some("Neon Arcade".into()),
+            }),
+            games: vec![],
+        })
+    }
+
+    async fn setup_connect_workspace(
+        &self,
+        params: &SetupConnectParams,
+    ) -> Result<SetupConnectResult, IpcError> {
+        Ok(SetupConnectResult {
+            connected: true,
+            workspace: SetupConnectedWorkspace {
+                name: "Neon Arcade".into(),
+                slug: params.workspace_slug.clone(),
+            },
+            station_name: "Station 04".into(),
+        })
+    }
+
+    async fn get_setup_games(&self) -> Result<SetupGamesResult, IpcError> {
+        Ok(SetupGamesResult { games: vec![] })
+    }
+
+    async fn setup_set_game_path(
+        &self,
+        params: &SetupSetGamePathParams,
+    ) -> Result<SetupSetGamePathResult, IpcError> {
+        Ok(SetupSetGamePathResult {
+            game_id: params.game_id.clone(),
+            saved: true,
+            path_source: "panel".into(),
+        })
+    }
+
+    async fn setup_complete(
+        &self,
+        _params: &SetupCompleteParams,
+    ) -> Result<SetupCompleteResult, IpcError> {
+        Ok(SetupCompleteResult { completed: true })
     }
 }
 
@@ -838,6 +892,11 @@ async fn admin_socket_requires_admin_client_kind_and_enforces_method_isolation()
         "get_lockdown_status",
         "get_status",
         "list_games",
+        "get_setup_state",
+        "setup_connect_workspace",
+        "get_setup_games",
+        "setup_set_game_path",
+        "setup_complete",
     ] {
         let response = client
             .admin_request(method, json!({}), Duration::from_secs(3))
@@ -917,4 +976,209 @@ async fn kiosk_socket_rejects_admin_client_kind_and_admin_methods() {
 
     controller.shutdown();
     server_task.await.expect("join").expect("server cleanup");
+}
+
+#[tokio::test]
+async fn setup_methods_are_kiosk_only_and_validate_params_before_dispatch() {
+    let handler = FakeHandler::new();
+    let call = |method: &str, params: serde_json::Value| {
+        let handler = &handler;
+        let method = method.to_string();
+        async move {
+            dispatch_request_async(
+                handler,
+                Request {
+                    id: "setup".into(),
+                    method,
+                    params,
+                },
+            )
+            .await
+        }
+    };
+
+    // Every setup method parses and is restricted to the kiosk channel.
+    for method in [
+        "get_setup_state",
+        "setup_connect_workspace",
+        "get_setup_games",
+        "setup_set_game_path",
+        "setup_complete",
+    ] {
+        let kind = MethodKind::parse(method).expect("known method");
+        assert_eq!(kind.required_client_kind(), Some(crate::CLIENT_KIND_KIOSK));
+        assert_ne!(kind.required_client_kind(), Some(crate::CLIENT_KIND_ADMIN));
+    }
+
+    let state = call("get_setup_state", json!({})).await;
+    assert!(state.ok, "{:?}", state.error);
+    assert_eq!(state.result.unwrap()["workspace"]["name"], "Neon Arcade");
+    let bad = call("get_setup_state", json!({"extra": true})).await;
+    assert_eq!(bad.error.unwrap().code, "invalid_request");
+
+    let games = call("get_setup_games", json!({})).await;
+    assert!(games.ok);
+    assert_eq!(games.result.unwrap(), json!({"games": []}));
+
+    let connected = call(
+        "setup_connect_workspace",
+        json!({"workspace_slug": "neon-arcade", "device_token": "ggdev_secret_token"}),
+    )
+    .await;
+    assert!(connected.ok, "{:?}", connected.error);
+    assert_eq!(connected.result.unwrap()["connected"], true);
+
+    // Invalid project/slug/token values are rejected without echoing the token.
+    for (slug, token) in [
+        ("", "ggdev_secret"),
+        ("neon arcade", "ggdev_secret"),
+        ("neon/arcade", "ggdev_secret"),
+        ("neon-arcade", ""),
+        ("neon-arcade", "bad\ntoken"),
+    ] {
+        let resp = call(
+            "setup_connect_workspace",
+            json!({"workspace_slug": slug, "device_token": token}),
+        )
+        .await;
+        assert!(!resp.ok);
+        let err = resp.error.unwrap();
+        assert_eq!(err.code, "invalid_request");
+        assert!(!err.message.contains("ggdev_secret"));
+    }
+    // Params Debug never prints the device token.
+    let params = SetupConnectParams {
+        workspace_slug: "neon-arcade".into(),
+        device_token: "ggdev_top_secret".into(),
+    };
+    assert!(!format!("{params:?}").contains("ggdev_top_secret"));
+
+    // Path validation: valid absolute forms accepted, bad forms rejected
+    // before the handler runs and without echoing the supplied path.
+    for exe in [
+        "C:\\Games\\Valorant\\valorant.exe",
+        "/opt/games/valorant",
+        "\\\\server\\share\\games\\game.exe",
+    ] {
+        let resp = call(
+            "setup_set_game_path",
+            json!({"game_id": "default-valorant", "exe_path": exe}),
+        )
+        .await;
+        assert!(resp.ok, "path {exe} should validate: {:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["saved"], true);
+    }
+    let bad_paths = [
+        "",
+        "relative\\game.exe",
+        "C:relative.exe",
+        "C:\\",
+        "/",
+        "C:\\Games\\..\\game.exe",
+        "C:\\Games\\game.exe\\",
+        "C:\\Games\\bad\u{0007}.exe",
+    ];
+    for bad in bad_paths {
+        let resp = call(
+            "setup_set_game_path",
+            json!({"game_id": "default-valorant", "exe_path": bad}),
+        )
+        .await;
+        assert!(!resp.ok, "path {bad:?} must be rejected");
+        let err = resp.error.unwrap();
+        assert_eq!(err.code, "invalid_request", "path {bad:?}");
+        if !bad.is_empty() {
+            assert!(
+                !err.message.contains(bad),
+                "error echoed path: {}",
+                err.message
+            );
+        }
+    }
+    let long = format!("/{}", "a".repeat(600));
+    let resp = call(
+        "setup_set_game_path",
+        json!({"game_id": "default-valorant", "exe_path": long}),
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, "invalid_request");
+    // Working dir and launch args validation; params Debug redacts paths.
+    let resp = call(
+        "setup_set_game_path",
+        json!({"game_id": "default-valorant", "exe_path": "/opt/g.exe", "working_dir": "relative"}),
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, "invalid_request");
+    let resp = call(
+        "setup_set_game_path",
+        json!({"game_id": "default-valorant", "exe_path": "/opt/g.exe", "launch_args": "-a\nb"}),
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, "invalid_request");
+    let resp = call(
+        "setup_set_game_path",
+        json!({"game_id": "../escape", "exe_path": "/opt/g.exe"}),
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, "invalid_request");
+    let debug = format!(
+        "{:?}",
+        SetupSetGamePathParams {
+            game_id: "default-valorant".into(),
+            exe_path: "C:\\Secret\\game.exe".into(),
+            working_dir: Some("C:\\Secret".into()),
+            launch_args: Some("--secret".into()),
+        }
+    );
+    assert!(!debug.contains("Secret"));
+    assert!(!debug.contains("game.exe"));
+
+    // setup_complete accepts empty/null params and validates optional IDs.
+    for params in [
+        json!({}),
+        json!(null),
+        json!({"game_ids": ["default-valorant"]}),
+    ] {
+        let resp = call("setup_complete", params).await;
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["completed"], true);
+    }
+    for bad in [
+        json!({"unexpected": true}),
+        json!({"game_ids": ["bad id"]}),
+        json!({"game_ids": "../escape"}),
+        json!([]),
+    ] {
+        let resp = call("setup_complete", bad.clone()).await;
+        assert!(!resp.ok, "bad params {bad:?} unexpectedly accepted");
+        assert_eq!(resp.error.unwrap().code, "invalid_request");
+    }
+
+    // Admin-kind handler rejects every kiosk setup method.
+    let admin = AdminFakeHandler::new();
+    for (method, params) in [
+        ("get_setup_state", json!({})),
+        (
+            "setup_connect_workspace",
+            json!({"workspace_slug": "neon", "device_token": "tok"}),
+        ),
+        ("get_setup_games", json!({})),
+        (
+            "setup_set_game_path",
+            json!({"game_id": "default-valorant", "exe_path": "/opt/g.exe"}),
+        ),
+        ("setup_complete", json!({})),
+    ] {
+        let resp = dispatch_request_async(
+            &admin,
+            Request {
+                id: "admin".into(),
+                method: method.into(),
+                params,
+            },
+        )
+        .await;
+        assert!(!resp.ok, "{method}");
+        assert_eq!(resp.error.unwrap().code, "unsupported_method", "{method}");
+    }
 }

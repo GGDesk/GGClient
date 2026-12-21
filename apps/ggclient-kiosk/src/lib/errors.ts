@@ -128,3 +128,28 @@ const STAFF_ERROR_COPY: Record<string, string> = {
 export function describeStaffError(error: CommandError): string {
   return STAFF_ERROR_COPY[error.code] ?? STAFF_UNAVAILABLE_MESSAGE;
 }
+
+const SETUP_ERROR_COPY: Record<string, string> = {
+  invalid_request: "Check the setup details and try again.",
+  workspace_connect_failed: "Workspace or device token is invalid.",
+  rate_limited: "Too many attempts. Wait a moment and try again.",
+  api_unreachable: "Could not reach GGDesk. Check the connection and try again.",
+  workspace_not_connected: "Connect your workspace before continuing setup.",
+  workspace_unavailable: "Could not load the workspace games. Try again.",
+  path_not_found: "That executable wasn't found. Check the path and try again.",
+  invalid_path: "GGDesk rejected that game path. Check the path and try again.",
+  game_not_assigned: "That game isn't assigned to this workspace anymore.",
+  game_not_found: "That game isn't available on this station.",
+  setup_save_failed: "Could not save the game path. Try again.",
+  setup_incomplete: "Add a game path before finishing setup.",
+  setup_unavailable: "Setup can't reach GGDesk on this station. Contact support.",
+  agent_unreachable: "The station agent isn't responding. Try again in a moment.",
+  agent_not_ready: "This station isn't ready for setup yet.",
+  invalid_agent_response: "The station agent returned an unexpected response. Try again.",
+  invalid_response: "The station agent returned an unexpected response. Try again.",
+};
+
+/** Maps first-run setup failures to plain inline copy (never raw agent text). */
+export function describeSetupError(error: CommandError): string {
+  return SETUP_ERROR_COPY[error.code] ?? "Setup couldn't complete that step. Check the details and try again.";
+}

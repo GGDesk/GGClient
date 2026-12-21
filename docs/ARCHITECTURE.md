@@ -1,6 +1,6 @@
 # GGClient — Architecture (Revised)
 
-Status: **backend implemented through Phase 4 (Staff Access) and the Windows kiosk-lockdown backend of Phase 5.** Portable logic is tested on Linux; Windows-only implementations (Net/LSA/Winlogon/WMI/PowerShell/WTS/shutdown/pipe DACL) are written and compile-checked for `x86_64-pc-windows-gnu` only — **not executed on a Windows host**. Offline allowance/reconciliation remains designed, not implemented. This revision replaces the earlier draft stack entirely: **Rust + Tauri 2**, no .NET/C# and no Electron anywhere in this repository.
+Status: **backend implemented through Phase 4 (Staff Access) and the Windows kiosk-lockdown backend of Phase 5.** Portable logic is tested on Linux; Windows-only implementations (Net/LSA/Winlogon/WMI/PowerShell/WTS/shutdown/pipe DACL) are written and compile-checked for `x86_64-pc-windows-gnu` only — **not executed on a Windows host**. Offline allowance/reconciliation remains designed, not implemented. This revision replaces the earlier draft stack entirely: **Rust + Tauri 2**, no .NET/C# and no Electron anywhere in this repository. First-run setup (panel-driven café branding, workspace connection, game path configuration) and the game library filtered to games with configured paths are implemented across the Agent and Kiosk.
 
 ## 1. Components and trust boundaries
 
@@ -9,13 +9,13 @@ GGClient is the Windows component of GGDesk and the third system alongside `GGDe
 | Component | Form | Runs as | Talks to API | Privilege |
 |---|---|---|---|---|
 | **GGClient Agent** | Native Rust Windows Service (`ggclient-agent.exe`) | LocalSystem in dev; dedicated virtual/service account in production | Yes — device token only (`X-Device-Token`) | Minimal: its state directory, reading approved game installs, launching/stopping approved games (Phase 2+), kiosk named-pipe server, admin-only named-pipe server, kiosk lockdown/maintenance controller (elevated Windows mechanisms) |
-| **GGClient Kiosk** | **Tauri 2** desktop app, **React + TypeScript** UI | Standard interactive kiosk user (auto-logon) | Customer login only | No admin rights; no device token; no process launching; IPC client only |
+| **GGClient Kiosk** | **Tauri 2** desktop app, **React + TypeScript** UI | Standard interactive kiosk user (auto-logon) | Customer login only (device tokens are forwarded once during first-run setup and never stored in the webview) | No admin rights; no token at rest; no process launching; IPC client only |
 
 Hard rules preserved from the original brief:
 
 - The Agent owns **all** game launching, process monitoring, session enforcement and device communication. The Kiosk never launches processes and never decides balances.
 - The API remains authoritative for session accounting and wallet balances. The Kiosk displays server values; it cannot compute or invent them.
-- The Kiosk never holds the device token and never receives executable paths it can influence. IPC carries IDs (game/installation), never paths, args or commands from the customer side.
+- The Kiosk never holds the device token at rest and never receives executable paths back from the Agent. IPC carries IDs (game/installation) for customer actions; the only path-bearing request is the write-only first-run `setup_set_game_path` (validated absolute executable path forwarded once, never echoed back, never accessible to customers once setup is complete).
 - No arbitrary command execution anywhere. Every Agent operation — API command or IPC request — passes an allowlist and parameter validation.
 - No driver work, no bypassing Windows security, no unsupported lockdown tricks.
 
@@ -26,7 +26,7 @@ flowchart LR
     Agent -->|heartbeat, acks| API
     Agent -->|approved exe only, Phase 2+| Games["Game processes<br/>(monitored by Agent)"]
     Kiosk["GGClient Kiosk<br/>Tauri 2 + React/TS (Phase 3+)"] -->|customer login| API
-    Kiosk <-->|"authenticated named pipe<br/>allowlisted IPC"| Agent
+    Kiosk <-->|"authenticated named pipe<br/>allowlisted IPC<br/>(setup, library, launch, staff)"| Agent
     Admin["ggclient-agent lockdown CLI<br/>(elevated administrator)"] <-->|"admin named pipe<br/>SYSTEM + Administrators only"| Agent
     Agent -->|"staff unlock / maintenance events"| API
     Agent -->|"DPAPI-protected token,<br/>SQLite WAL state"| Disk[("ProgramData\\GGClient")]
@@ -87,7 +87,7 @@ ggclient-agent.exe (Windows Service)
 ### 3.3 API sync and commands (Phase 1)
 
 - Heartbeat ≤30s keeps the PC `available` inside the server's 120s offline threshold.
-- Sync cycle stores: PC snapshot (incl. `active_session` for later phases), game assignments (`game_id`, per-install `exe_path`/`launch_args`/`working_dir`, `enabled`, `is_installed`), pending commands.
+- Sync cycle stores: PC snapshot (incl. `active_session` for later phases), game assignments (`game_id`, per-install `exe_path`/`launch_args`/`working_dir`, `enabled`, `is_installed`), pending commands, and the workspace cache (`tenant.slug`/`tenant.name`/`branch.name`, schema v3) from `/device/me`. The café name drives `get_status.workspace_name`; sync updates it without overwriting locally saved game paths.
 - Command allowlist in Phase 1: `sync_games` → ack success with assignment count. Everything else (`launch_game`, `close_game`, `lock`, `unlock`, `topup_prompt`, `end_session`, unknown strings) → ack **failed** with `result: {"error":"unsupported_in_phase_1", ...}` so Panel shows a truthful failure instead of a forever-pending command. Server command types are free-form, so the Agent allowlist is the security boundary.
 - Execute-once + ack-outbox: ack HTTP failure leaves the command `pending` server-side and re-delivered; local execution store prevents double execution, outbox retries acks (see `LOCAL_STATE.md`).
 
@@ -210,10 +210,46 @@ account changes are attempted first.
   remain optional for kiosk builds; older kiosks keep working on the Phase 1
   methods. Kiosk UI work is tracked separately.
 
+### 3.6 First-run setup and workspace branding
+
+The Agent owns first-run setup state in SQLite schema v3 (`workspace_cache`,
+`game_paths`, `local_games`, `workspace_games`; see `LOCAL_STATE.md`) and
+exposes five kiosk-only IPC methods (see `IPC_CONTRACT.md`):
+
+1. **Connect workspace** (`setup_connect_workspace`): the kiosk submits the
+   workspace slug + device token. The Agent validates via `GET /device/me`,
+   requires `tenant.slug` to match the slug case-insensitively, rejects
+   mismatch/invalid credentials with a generic `workspace_connect_failed`
+   without storing the token, and on success persists provisioning + encrypted
+   token through the existing `provision()` / secret protector, caching tenant
+   slug/name/branch. The café name is immediately available via `get_status`.
+2. **Game paths** (`get_setup_games`, `setup_set_game_path`): when connected
+   the Agent fetches `GET /device/workspace` (caching panel metadata); enabled
+   panel games are shown with `path_added` when an effective executable path
+   exists. If the panel list is empty, curated default templates (Valorant,
+   Counter-Strike 2, GTA V, Fortnite, Apex Legends, Dota 2) are returned with
+   `path_added: false`. Saving a path validates it portably (absolute Windows
+   drive/UNC or POSIX path, ≤ 512 chars, no control chars/`..`), checks file
+   existence on Windows, forwards panel-assigned games to
+   `PUT /device/games/{game_id}/installation` when connected, and always keeps
+   a local override. Responses never include the stored path.
+3. **Complete** (`setup_complete`): requires a connected workspace and at least
+   one added path, persists the completed flag and is idempotent. The kiosk
+   then transitions to customer sign-in.
+
+`list_games` returns only games with an added effective path, so the customer
+library is panel-driven plus locally configured template games; sync preserves
+local overrides. Café branding in the kiosk top bar is the plain cached café
+name from `get_status.workspace_name` (no logo tile or image).
+
 ## 4. Kiosk design (Tauri 2 + React/TS, Phase 3+)
 
-- Premium gaming-launcher look (not an admin dashboard): dark-first, restrained GGClient red accent, strong typography, real game artwork from assignments, clean library grid, prominent remaining-time indicator. Brand-consistent with Panel, visually distinct.
-- React/TS frontend talks **only** to Tauri commands (`login_customer`, `get_status`, `list_games`, `launch_game`, `logout`, `get_session`) implemented in `src-tauri`; those commands are the only ones in the Tauri capability allowlist. No Tauri shell plugin, no arbitrary fs access, strict CSP, no remote content.
+- Premium gaming-launcher look (not an admin dashboard): dark-first, strong typography, real game artwork from assignments, clean library grid and prominent remaining-time indicator. Brand-consistent with Panel, visually distinct.
+- React/TS frontend talks **only** to Tauri commands implemented in `src-tauri` (`login_customer`, `logout_customer`, `refresh_customer`, `get_agent_status`, `list_games`, `launch_game`, `get_setup_state`, `get_setup_games`, `setup_connect_workspace`, `setup_set_game_path`, `setup_complete`, `staff_unlock`, `staff_lock`, `get_lockdown_status`); those commands are the only ones in the Tauri capability allowlist. No Tauri shell plugin, no arbitrary fs access, strict CSP, no remote content.
+- **Startup phases** `booting | setup | login | home`: startup calls `get_setup_state` and routes to the full-screen `SetupWizard` when `needs_setup`, else to login. Browser previews: `?preview=setup` (wizard), `?preview=home` (seeded home session, unchanged), default (login).
+- **Setup wizard:** Step 1 connects the workspace (slug + password-style device token, inline validation, helper copy pointing to GGDesk Panel, success shows café name); Step 2 lists panel/local/default games as cards with artwork/description and a `Path added` or `Add path` badge, inline executable path input + Save with inline errors, and a `Finish setup` primary action disabled until at least one path is added. Neutral white/grey/black chrome; red only for genuine errors; designed to fit 1270×715 and 960×600 without page overflow.
+- **Simplified customer login:** sign-in form only (username/email + password + Sign in, inline errors) on a plain dark background, with a very subtle Staff pill opening the staff maintenance dialog. No marketing hero, artwork panels or brand clutter.
+- **Home:** top bar shows the café name as plain text from agent `workspace_name` (gracefully truncated; fallback `GGDesk Station`), station pill, wallet/profile/logout and Staff pill. Library comes only from `list_games`; when empty it shows “No games configured yet, ask staff to add a game path in setup”.
 - Customer auth: username/password via existing `POST /auth/customer/login` (password held in memory only, never persisted; token likewise in memory / OS-protected storage if caching is ever needed). QR/PIN is an extension point for a future API credential type — not built against a nonexistent endpoint.
 - **Blocker for real sessions:** device-authenticated session start/end endpoints do not exist yet (API gap #1 in `API_AUDIT.md`). Kiosk Phase 3 can build UI + login + catalogue display, but launching into a billable session needs that API work; staff session endpoints must never be called with a customer token.
 - Lockdown (Phase 5 backend implemented — §3.5): Assigned Access Shell Launcher CSP custom shell = the Tauri app, Keyboard Filter rules for OS shortcuts, audited Staff Access via API-issued maintenance windows (`staff_*` kiosk IPC, admin pipe), secure relock with one reboot. No kernel driver, no unsupported hacks. Offline allowance/session enforcement remains future work.
@@ -249,7 +285,7 @@ docs/                          ARCHITECTURE, API_AUDIT, IPC_CONTRACT, LOCAL_STAT
 | Phase | Scope | Gate |
 |---|---|---|
 | **1. Agent foundation** | Workspace + crates above; service skeleton (SCM + console dev mode); provisioning with DPAPI storage; heartbeat + backoff; `/device/me` sync incl. assignments; command store/outbox (`sync_games`); IPC server (`ping`, `get_status`); SQLite WAL + migrations + recovery; tracing JSON logs; `cargo test` green on Linux; Windows-target compile check | Implemented; portable Linux-tested, Windows code compile-checked only |
-| 2. Game execution | Assignment validation, health reporting, `list_games`/`launch_game` via IPC; process-tree monitoring/stop remains future work | Partially implemented (launch + health + cached catalogue); no monitoring/stop yet |
+| 2. Game execution | Assignment validation, health reporting, `list_games`/`launch_game` via IPC; first-run setup game paths + workspace cache; process-tree monitoring/stop remains future work | Partially implemented (launch + health + cached catalogue filtered to configured paths, setup wizard); no monitoring/stop yet |
 | 3. Kiosk foundation | Tauri 2 + React/TS UI, customer login, catalogue, launch via IPC, session display; **needs API device-session endpoints** | Kiosk app present in `apps/ggclient-kiosk`; device-session endpoints still absent |
 | 4. Staff Access | Staff auth via API (`POST /device/staff-unlock`, permission/branch checks, audit), `device/maintenance-event`, kiosk `staff_unlock`/`staff_lock`/`get_lockdown_status`, admin `end_maintenance`, schema v2, portable state machine | Backend implemented; portable Linux-tested, Windows OS effects compile-checked only |
 | 5. Resilience & lockdown | Offline allowance, ordered end-session, reconciliation; Shell Launcher/Assigned Access, Keyboard Filter, Winlogon autologon + LSA secret, WTS logoff, reboot, admin pipe/CLI, SCM recovery | Lockdown backend implemented (Windows code compile-checked only, not Windows-tested); offline allowance/reconciliation still not implemented |

@@ -1,33 +1,61 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Customer, MaintenanceSession, StaffUnlockResult } from "./lib/types";
-import { createBackend, isPreviewHomeRequested, isPreviewMode } from "./lib/backend";
+import type { Customer, MaintenanceSession, SetupState, StaffUnlockResult } from "./lib/types";
+import { createBackend, previewModeRequested } from "./lib/backend";
 import { normalizeCustomer } from "./lib/format";
 import { sessionFromLockdownStatus, sessionFromUnlock } from "./lib/maintenance";
 import { BootScreen } from "./components/BootScreen";
 import { HomeScreen } from "./components/HomeScreen";
 import { LoginScreen } from "./components/LoginScreen";
 import { MaintenanceScreen } from "./components/MaintenanceScreen";
+import { SetupWizard } from "./components/SetupWizard";
 
-type Phase = "booting" | "login" | "home";
+type Phase = "booting" | "setup" | "login" | "home";
 
 const SESSION_EXPIRED_NOTICE = "Your session has expired. Please sign in again.";
 
 export default function App() {
   // The backend is chosen once at startup: Tauri IPC inside the app, an
-  // in-memory preview transport in a plain browser.
-  const previewHomeRef = useRef<boolean>(isPreviewHomeRequested());
-  const backendRef = useRef(createBackend({ previewHome: previewHomeRef.current }));
+  // in-memory preview transport in a plain browser. `?preview=home` skips
+  // setup (seeded session); `?preview=setup` starts the first-run wizard.
+  const previewModeRef = useRef<"setup" | "home" | null>(previewModeRequested());
+  const backendRef = useRef(
+    createBackend({
+      previewHome: previewModeRef.current === "home",
+      previewSetup: previewModeRef.current === "setup",
+    }),
+  );
   const backend = backendRef.current;
-  const preview = isPreviewMode();
 
-  const [phase, setPhase] = useState<Phase>(previewHomeRef.current ? "booting" : "login");
+  const [phase, setPhase] = useState<Phase>("booting");
+  const [setupState, setSetupState] = useState<SetupState | null>(null);
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [maintenance, setMaintenance] = useState<MaintenanceSession | null>(null);
 
-  // `?preview=home` (browser preview only) restores the seeded preview session.
+  // Startup routing: ask the station agent whether first-run setup is needed.
+  // `?preview=home` (browser preview only) keeps its seeded home/session path.
   useEffect(() => {
-    if (!previewHomeRef.current) return;
+    if (previewModeRef.current === "home") return;
+    let active = true;
+    backend
+      .get_setup_state()
+      .then((state) => {
+        if (!active) return;
+        setSetupState(state);
+        setPhase(state.needs_setup ? "setup" : "login");
+      })
+      .catch(() => {
+        // If the agent can't report setup state, fall back to customer sign-in.
+        if (active) setPhase("login");
+      });
+    return () => {
+      active = false;
+    };
+  }, [backend]);
+
+  // `?preview=home` restores the seeded preview session exactly as before.
+  useEffect(() => {
+    if (previewModeRef.current !== "home") return;
     let active = true;
     backend
       .refresh_customer()
@@ -63,6 +91,12 @@ export default function App() {
       active = false;
     };
   }, [backend]);
+
+  const handleSetupComplete = useCallback(() => {
+    setSetupState(null);
+    setNotice(null);
+    setPhase("login");
+  }, []);
 
   const handleSignedIn = useCallback((next: Customer) => {
     setCustomer(next);
@@ -103,8 +137,12 @@ export default function App() {
     return <MaintenanceScreen backend={backend} session={maintenance} onExit={handleMaintenanceExit} />;
   }
 
-  if (phase === "booting") {
+  if (phase === "booting" || (phase === "setup" && !setupState)) {
     return <BootScreen />;
+  }
+
+  if (phase === "setup" && setupState) {
+    return <SetupWizard backend={backend} initialState={setupState} onComplete={handleSetupComplete} />;
   }
 
   if (phase === "home" && customer) {
@@ -123,10 +161,10 @@ export default function App() {
   return (
     <LoginScreen
       backend={backend}
-      preview={preview}
       notice={notice}
       onSignedIn={handleSignedIn}
       onDismissNotice={handleDismissNotice}
+      onStaffUnlocked={handleStaffUnlocked}
     />
   );
 }

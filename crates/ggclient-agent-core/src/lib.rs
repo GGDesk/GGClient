@@ -10,6 +10,7 @@ pub mod heartbeat;
 pub mod instance;
 pub mod launch;
 pub mod lockdown;
+pub mod setup;
 pub mod status;
 pub mod time;
 
@@ -48,6 +49,11 @@ pub use lockdown::{
     remove_lockdown, run_maintenance_loop, ApplyLockdownOutcome, ApplyLockdownSpec,
     DetectionReport, LockdownController, LockdownError, MaintenanceRuntime, MaintenanceWorker,
     RelockReason, RemoveLockdownOutcome, StartupReport,
+};
+pub use setup::{
+    default_template, default_templates, setup_game_from_effective, setup_game_from_template,
+    workspace_info_from_cache, DefaultGameTemplate, FixedPathExistence, PathExistence,
+    SystemPathExistence,
 };
 pub use status::{AdminIpcHandler, AgentIpcHandler, StoreJournalSink};
 pub use time::{

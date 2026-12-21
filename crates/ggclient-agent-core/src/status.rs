@@ -1,16 +1,24 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ggclient_agent_storage::SecretProtector;
+use std::collections::{HashMap, HashSet};
+
+use ggclient_agent_storage::{LocalGameInput, SecretProtector, WorkspaceGameInput};
+use ggclient_api::{ApiError, DeviceApi, GameInstallationRequest, HttpDeviceApi};
 use ggclient_ipc::{
     EndMaintenanceResult, GameHealth, GameSummary, GetLockdownStatusResult, GetStatusResult,
     IpcError, IpcHandler, JournalSink, LaunchGameParams, LaunchGameResult, ListGamesResult,
     LockdownApplyParams, LockdownApplyResult, LockdownRemoveResult, LockdownStatusResult,
-    PingResult, StaffLockResult, StaffUnlockParams, StaffUnlockResult, CLIENT_KIND_ADMIN,
+    PingResult, SetupCompleteParams, SetupCompleteResult, SetupConnectParams, SetupConnectResult,
+    SetupConnectedWorkspace, SetupGame, SetupGamesResult, SetupSetGamePathParams,
+    SetupSetGamePathResult, SetupStateResult, StaffLockResult, StaffUnlockParams,
+    StaffUnlockResult, CLIENT_KIND_ADMIN,
 };
 use serde_json::Value;
 
+use crate::agent::{persist_provisioning, try_load_api};
 use crate::config::Config;
+use crate::error::CoreError;
 use crate::launch::{
     check_install, parse_launch_args, GameLauncher, InstallCheck, LaunchError, LaunchSpec,
     SystemLauncher,
@@ -19,6 +27,10 @@ use crate::lockdown::{
     admin_lockdown_status, apply_lockdown, begin_end_maintenance, begin_staff_lock,
     begin_staff_unlock, lockdown_status_for_kiosk, remove_lockdown, LockdownController,
     MaintenanceRuntime,
+};
+use crate::setup::{
+    default_template, default_templates, setup_game_from_effective, setup_game_from_template,
+    workspace_info_from_cache, PathExistence, SystemPathExistence,
 };
 use crate::time::{iso, parse_iso, Clock, RuntimeStatus};
 use crate::{lock_store, SharedStore};
@@ -55,6 +67,8 @@ pub struct AgentIpcHandler {
     clock: Arc<dyn Clock>,
     launcher: Arc<dyn GameLauncher>,
     maintenance: Option<MaintenanceRuntime>,
+    api: Option<Arc<dyn DeviceApi>>,
+    path_checker: Arc<dyn PathExistence>,
 }
 
 impl AgentIpcHandler {
@@ -73,6 +87,8 @@ impl AgentIpcHandler {
             clock,
             launcher: Arc::new(SystemLauncher),
             maintenance: None,
+            api: None,
+            path_checker: Arc::new(SystemPathExistence),
         }
     }
 
@@ -84,6 +100,205 @@ impl AgentIpcHandler {
     pub fn with_maintenance(mut self, runtime: MaintenanceRuntime) -> Self {
         self.maintenance = Some(runtime);
         self
+    }
+
+    /// Overrides the API client used by setup methods. When not set, the
+    /// handler builds an HTTP client from the stored device token on demand.
+    pub fn with_api(mut self, api: Arc<dyn DeviceApi>) -> Self {
+        self.api = Some(api);
+        self
+    }
+
+    /// Overrides the executable-existence check used before saving paths
+    /// (portable tests inject a fake; Windows uses the real filesystem).
+    pub fn with_path_checker(mut self, checker: Arc<dyn PathExistence>) -> Self {
+        self.path_checker = checker;
+        self
+    }
+
+    fn resolve_api(&self) -> Option<Arc<dyn DeviceApi>> {
+        self.api
+            .clone()
+            .or_else(|| try_load_api(&self.store, &self.config, &self.protector))
+    }
+
+    fn require_connected_pc(&self) -> Result<String, IpcError> {
+        let guard = lock_store(&self.store);
+        let prov = guard
+            .provisioning()
+            .map_err(ipc_storage_error)?
+            .ok_or_else(workspace_not_connected)?;
+        if guard.load_token(self.protector.as_ref()).is_err() {
+            return Err(workspace_not_connected());
+        }
+        Ok(prov.pc_id)
+    }
+
+    /// Collects the setup game cards from cached effective state. When no
+    /// panel games and no locally configured games exist, returns defaults.
+    fn collect_setup_games(&self, pc_id: &str) -> Result<Vec<SetupGame>, IpcError> {
+        let (effective, panel_ids, local_ids) = {
+            let guard = lock_store(&self.store);
+            let effective = guard
+                .list_effective_games(pc_id)
+                .map_err(ipc_storage_error)?;
+            let mut panel_ids: HashSet<String> = guard
+                .workspace_games()
+                .map_err(ipc_storage_error)?
+                .into_iter()
+                .map(|game| game.game_id)
+                .collect();
+            for assignment in guard.game_assignments(pc_id).map_err(ipc_storage_error)? {
+                panel_ids.insert(assignment.game_id);
+            }
+            let local_ids: HashSet<String> = guard
+                .local_games()
+                .map_err(ipc_storage_error)?
+                .into_iter()
+                .map(|game| game.game_id)
+                .collect();
+            (effective, panel_ids, local_ids)
+        };
+
+        let mut games: Vec<SetupGame> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for record in &effective {
+            if panel_ids.contains(&record.game_id) && record.enabled {
+                games.push(setup_game_from_effective(record));
+                seen.insert(record.game_id.clone());
+            }
+        }
+        for record in &effective {
+            if local_ids.contains(&record.game_id)
+                && record.enabled
+                && !seen.contains(&record.game_id)
+            {
+                games.push(setup_game_from_effective(record));
+                seen.insert(record.game_id.clone());
+            }
+        }
+        if games.is_empty() {
+            let by_id: HashMap<&str, &ggclient_agent_storage::EffectiveGameRecord> = effective
+                .iter()
+                .map(|record| (record.game_id.as_str(), record))
+                .collect();
+            for template in default_templates() {
+                let configured = by_id.get(template.game_id).copied();
+                games.push(setup_game_from_template(&template, configured));
+            }
+            // Keep the curated template order when showing default cards.
+            return Ok(games);
+        }
+        // Stable, case-insensitive ordering for workspace/local cards.
+        games.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.game_id.cmp(&b.game_id))
+        });
+        Ok(games)
+    }
+}
+
+fn workspace_not_connected() -> IpcError {
+    IpcError::new(
+        "workspace_not_connected",
+        "Connect your workspace before continuing setup.",
+    )
+}
+
+fn connect_invalid() -> IpcError {
+    IpcError::new(
+        "workspace_connect_failed",
+        "Workspace or device token is invalid.",
+    )
+}
+
+fn rate_limited_error() -> IpcError {
+    IpcError::new(
+        "rate_limited",
+        "Too many attempts. Wait a moment and try again.",
+    )
+}
+
+fn api_unreachable_error() -> IpcError {
+    IpcError::new(
+        "api_unreachable",
+        "Could not reach GGDesk. Check the connection and try again.",
+    )
+}
+
+fn map_connect_api_error(err: ApiError) -> IpcError {
+    match err {
+        ApiError::Unauthorized { .. }
+        | ApiError::Forbidden { .. }
+        | ApiError::NotFound { .. }
+        | ApiError::Validation { .. } => connect_invalid(),
+        ApiError::RateLimited { .. } => rate_limited_error(),
+        ApiError::Network { .. } | ApiError::Unavailable { .. } | ApiError::Server { .. } => {
+            api_unreachable_error()
+        }
+        ApiError::InvalidResponse { .. } => IpcError::new(
+            "api_unreachable",
+            "GGDesk returned an unexpected response. Try again.",
+        ),
+        ApiError::Config { .. } => IpcError::new(
+            "setup_unavailable",
+            "Setup can't reach GGDesk on this station. Contact support.",
+        ),
+    }
+}
+
+fn map_workspace_api_error(err: ApiError) -> IpcError {
+    match err {
+        ApiError::Unauthorized { .. } => connect_invalid(),
+        ApiError::RateLimited { .. } => rate_limited_error(),
+        ApiError::Network { .. } | ApiError::Unavailable { .. } | ApiError::Server { .. } => {
+            api_unreachable_error()
+        }
+        ApiError::InvalidResponse { .. } => IpcError::new(
+            "api_unreachable",
+            "GGDesk returned an unexpected response. Try again.",
+        ),
+        ApiError::Config { .. } => IpcError::new(
+            "setup_unavailable",
+            "Setup can't reach GGDesk on this station. Contact support.",
+        ),
+        ApiError::Forbidden { .. } | ApiError::NotFound { .. } | ApiError::Validation { .. } => {
+            IpcError::new(
+                "workspace_unavailable",
+                "Could not load the workspace games. Try again.",
+            )
+        }
+    }
+}
+
+fn map_install_api_error(err: ApiError) -> IpcError {
+    match err {
+        ApiError::NotFound { .. } => IpcError::new(
+            "game_not_assigned",
+            "That game isn't assigned to this workspace anymore.",
+        ),
+        ApiError::Validation { .. } => IpcError::new(
+            "invalid_path",
+            "GGDesk rejected that game path. Check the path and try again.",
+        ),
+        ApiError::Unauthorized { .. } | ApiError::Forbidden { .. } => connect_invalid(),
+        ApiError::RateLimited { .. } => rate_limited_error(),
+        ApiError::Network { .. } | ApiError::Unavailable { .. } | ApiError::Server { .. } => {
+            IpcError::new(
+                "api_unreachable",
+                "Could not reach GGDesk to save the game path. Try again.",
+            )
+        }
+        ApiError::InvalidResponse { .. } => IpcError::new(
+            "api_unreachable",
+            "GGDesk returned an unexpected response. Try again.",
+        ),
+        ApiError::Config { .. } => IpcError::new(
+            "setup_unavailable",
+            "Setup can't reach GGDesk on this station. Contact support.",
+        ),
     }
 }
 
@@ -200,6 +415,13 @@ impl IpcHandler for AgentIpcHandler {
             .assignment_count(&prov.pc_id)
             .map_err(ipc_storage_error)?;
         let pending_commands = guard.pending_command_count().map_err(ipc_storage_error)?;
+        let cache = guard.workspace_cache().map_err(ipc_storage_error)?;
+        let setup_completed = guard.setup_completed().map_err(ipc_storage_error)?;
+        let workspace_name = cache
+            .and_then(|record| record.tenant_name)
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "GGDesk Station".to_string());
         drop(guard);
 
         let now = self.clock.now();
@@ -221,23 +443,29 @@ impl IpcHandler for AgentIpcHandler {
             api_reachable: self.status.api_reachable(),
             games_cached,
             pending_commands,
+            workspace_name,
+            needs_setup: !setup_completed,
+            setup_completed,
         })
     }
 
     fn list_games(&self) -> Result<ListGamesResult, IpcError> {
-        // Cached SQLite snapshot only: no network or filesystem access.
+        // Cached SQLite state only: no network or filesystem access. Only
+        // games with an added path are exposed to customers.
         let guard = lock_store(&self.store);
-        let prov = match guard.provisioning().map_err(ipc_storage_error)? {
-            Some(prov) => prov,
-            None => return Ok(ListGamesResult::default()),
-        };
+        let pc_id = guard
+            .provisioning()
+            .map_err(ipc_storage_error)?
+            .map(|prov| prov.pc_id)
+            .unwrap_or_default();
         let records = guard
-            .game_assignments(&prov.pc_id)
+            .list_effective_games(&pc_id)
             .map_err(ipc_storage_error)?;
         drop(guard);
 
         let mut games: Vec<GameSummary> = records
             .into_iter()
+            .filter(|record| record.path_added())
             .map(|record| GameSummary {
                 game_id: record.game_id,
                 installation_id: record.installation_id,
@@ -260,23 +488,22 @@ impl IpcHandler for AgentIpcHandler {
 
     fn launch_game(&self, params: &LaunchGameParams) -> Result<LaunchGameResult, IpcError> {
         params.validate()?;
-        let record = {
+        let (pc_id, record) = {
             let guard = lock_store(&self.store);
             let prov = guard
                 .provisioning()
                 .map_err(ipc_storage_error)?
                 .ok_or_else(|| IpcError::agent_not_ready("PC is not provisioned"))?;
-            guard
-                .game_assignments(&prov.pc_id)
+            let record = guard
+                .effective_game(&prov.pc_id, &params.game_id)
                 .map_err(ipc_storage_error)?
-                .into_iter()
-                .find(|record| record.game_id == params.game_id)
                 .ok_or_else(|| {
                     IpcError::new(
                         "game_not_found",
                         "That game isn't assigned to this station.",
                     )
-                })?
+                })?;
+            (prov.pc_id, record)
         };
 
         if record.installation_id != params.installation_id {
@@ -322,7 +549,7 @@ impl IpcHandler for AgentIpcHandler {
         let checked_at = iso(self.clock.now());
         match check_install(record.exe_path.as_deref(), record.working_dir.as_deref()) {
             InstallCheck::Missing => {
-                self.persist_game_health(&record.pc_id, &record.game_id, "missing", &checked_at)?;
+                self.persist_game_health(&pc_id, &record.game_id, "missing", &checked_at)?;
                 self.journal_game_event(
                     "game.launch_failed",
                     &record.game_id,
@@ -336,7 +563,7 @@ impl IpcHandler for AgentIpcHandler {
                 Err(not_installed())
             }
             InstallCheck::Invalid => {
-                self.persist_game_health(&record.pc_id, &record.game_id, "invalid", &checked_at)?;
+                self.persist_game_health(&pc_id, &record.game_id, "invalid", &checked_at)?;
                 self.journal_game_event(
                     "game.launch_failed",
                     &record.game_id,
@@ -353,7 +580,7 @@ impl IpcHandler for AgentIpcHandler {
                 exe_path,
                 working_dir,
             } => {
-                self.persist_game_health(&record.pc_id, &record.game_id, "valid", &checked_at)?;
+                self.persist_game_health(&pc_id, &record.game_id, "valid", &checked_at)?;
                 // The store lock is no longer held while the child process starts.
                 let spec = LaunchSpec {
                     game_id: record.game_id.clone(),
@@ -436,6 +663,431 @@ impl IpcHandler for AgentIpcHandler {
     async fn get_lockdown_status(&self) -> Result<GetLockdownStatusResult, IpcError> {
         self.require_provisioned()?;
         lockdown_status_for_kiosk(&self.store)
+    }
+
+    async fn get_setup_state(&self) -> Result<SetupStateResult, IpcError> {
+        let (pc_id, connected, completed, cache) = {
+            let guard = lock_store(&self.store);
+            let prov = guard.provisioning().map_err(ipc_storage_error)?;
+            let connected = match &prov {
+                Some(_) => guard.load_token(self.protector.as_ref()).is_ok(),
+                None => false,
+            };
+            let completed = guard.setup_completed().map_err(ipc_storage_error)?;
+            let cache = if connected {
+                guard.workspace_cache().map_err(ipc_storage_error)?
+            } else {
+                None
+            };
+            let pc_id = prov.map(|p| p.pc_id).unwrap_or_default();
+            (pc_id, connected, completed, cache)
+        };
+        let games = if connected {
+            self.collect_setup_games(&pc_id)?
+        } else {
+            Vec::new()
+        };
+        let workspace = if connected {
+            Some(workspace_info_from_cache(cache.as_ref()))
+        } else {
+            None
+        };
+        Ok(SetupStateResult {
+            needs_setup: !connected || !completed,
+            workspace,
+            games,
+        })
+    }
+
+    async fn setup_connect_workspace(
+        &self,
+        params: &SetupConnectParams,
+    ) -> Result<SetupConnectResult, IpcError> {
+        params.validate()?;
+        let slug = params.workspace_slug.trim();
+        let token = params.device_token.trim();
+        let api: Arc<dyn DeviceApi> = match &self.api {
+            Some(api) => Arc::clone(api),
+            None => Arc::new(
+                HttpDeviceApi::new(&self.config.api_base_url, token)
+                    .map_err(map_connect_api_error)?,
+            ),
+        };
+        let me = api.me().await.map_err(map_connect_api_error)?;
+        let tenant = me.tenant.as_ref().ok_or_else(connect_invalid)?;
+        let tenant_slug = tenant.slug.trim();
+        if tenant_slug.is_empty() || !tenant_slug.eq_ignore_ascii_case(slug) {
+            return Err(connect_invalid());
+        }
+        let provisioning = persist_provisioning(
+            &self.store,
+            &me,
+            &self.config,
+            token.as_bytes(),
+            self.protector.as_ref(),
+            self.clock.as_ref(),
+        )
+        .map_err(|err| match err {
+            CoreError::Api(api_err) => map_connect_api_error(api_err),
+            other => {
+                tracing::error!(error = %other, "failed to persist workspace connection");
+                IpcError::new(
+                    "setup_save_failed",
+                    "Could not save the workspace connection. Try again.",
+                )
+            }
+        })?;
+        let workspace_name = if tenant.name.trim().is_empty() {
+            tenant_slug.to_string()
+        } else {
+            tenant.name.trim().to_string()
+        };
+        self.journal_game_event(
+            "setup.workspace_connected",
+            &provisioning.pc_id,
+            &serde_json::json!({
+                "tenant_slug": tenant_slug,
+                "tenant_name": workspace_name,
+            }),
+        );
+        Ok(SetupConnectResult {
+            connected: true,
+            workspace: SetupConnectedWorkspace {
+                name: workspace_name,
+                slug: tenant_slug.to_string(),
+            },
+            station_name: provisioning.pc_name,
+        })
+    }
+
+    async fn get_setup_games(&self) -> Result<SetupGamesResult, IpcError> {
+        let pc_id = self.require_connected_pc()?;
+        let api = self.resolve_api().ok_or_else(workspace_not_connected)?;
+        let now = iso(self.clock.now());
+        match api.workspace().await {
+            Ok(workspace) => {
+                let workspace_pc = workspace
+                    .pc
+                    .as_ref()
+                    .map(|pc| pc.name.trim())
+                    .filter(|name| !name.is_empty());
+                let games: Vec<WorkspaceGameInput> = workspace
+                    .games
+                    .iter()
+                    .map(|game| WorkspaceGameInput {
+                        game_id: game.game_id.clone(),
+                        installation_id: game.installation_id.clone(),
+                        name: game.name.clone(),
+                        artwork_url: game.artwork_url.clone(),
+                        description: game.description.clone(),
+                        enabled: game.enabled,
+                        exe_path: game.exe_path.clone(),
+                        working_dir: game.working_dir.clone(),
+                        launch_args: game.launch_args.clone(),
+                        path_source: game.path_source.clone(),
+                    })
+                    .collect();
+                {
+                    let mut guard = lock_store(&self.store);
+                    guard
+                        .update_workspace_cache(
+                            Some(workspace.tenant.slug.as_str()),
+                            Some(workspace.tenant.name.as_str()),
+                            Some(workspace.branch.name.as_str()),
+                            workspace_pc,
+                            &now,
+                        )
+                        .map_err(ipc_storage_error)?;
+                    guard
+                        .apply_workspace(&games, &now)
+                        .map_err(ipc_storage_error)?;
+                    guard
+                        .journal(
+                            "setup.workspace_games_cached",
+                            Some(&pc_id),
+                            &serde_json::json!({
+                                "games": games.len(),
+                                "tenant_slug": workspace.tenant.slug,
+                                "tenant_name": workspace.tenant.name,
+                            }),
+                        )
+                        .map_err(ipc_storage_error)?;
+                }
+                let games = self.collect_setup_games(&pc_id)?;
+                Ok(SetupGamesResult { games })
+            }
+            Err(err) => {
+                // Offline fallback: use cached panel/local games when present.
+                let usable_cache = {
+                    let guard = lock_store(&self.store);
+                    let cached_workspace = guard.workspace_games().map_err(ipc_storage_error)?;
+                    let cached_local = guard.local_games().map_err(ipc_storage_error)?;
+                    let cached_assignments =
+                        guard.game_assignments(&pc_id).map_err(ipc_storage_error)?;
+                    !cached_workspace.is_empty()
+                        || !cached_local.is_empty()
+                        || !cached_assignments.is_empty()
+                };
+                if usable_cache {
+                    let games = self.collect_setup_games(&pc_id)?;
+                    Ok(SetupGamesResult { games })
+                } else {
+                    Err(map_workspace_api_error(err))
+                }
+            }
+        }
+    }
+
+    async fn setup_set_game_path(
+        &self,
+        params: &SetupSetGamePathParams,
+    ) -> Result<SetupSetGamePathResult, IpcError> {
+        params.validate()?;
+        let exe_path = params.exe_path.trim();
+        let working_dir = params
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let launch_args = params
+            .launch_args
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        if !self.path_checker.exists(exe_path) {
+            return Err(IpcError::new(
+                "path_not_found",
+                "That executable wasn't found. Check the path and try again.",
+            ));
+        }
+
+        let (pc_id, connected) = {
+            let guard = lock_store(&self.store);
+            let prov = guard.provisioning().map_err(ipc_storage_error)?;
+            let connected = match &prov {
+                Some(_) => guard.load_token(self.protector.as_ref()).is_ok(),
+                None => false,
+            };
+            let pc_id = prov.map(|p| p.pc_id).unwrap_or_default();
+            (pc_id, connected)
+        };
+
+        let (effective, panel_ids) = {
+            let guard = lock_store(&self.store);
+            let effective = guard
+                .list_effective_games(&pc_id)
+                .map_err(ipc_storage_error)?;
+            let mut panel_ids: HashSet<String> = guard
+                .workspace_games()
+                .map_err(ipc_storage_error)?
+                .into_iter()
+                .map(|game| game.game_id)
+                .collect();
+            for assignment in guard.game_assignments(&pc_id).map_err(ipc_storage_error)? {
+                panel_ids.insert(assignment.game_id);
+            }
+            (effective, panel_ids)
+        };
+
+        let target = effective
+            .iter()
+            .find(|record| record.game_id == params.game_id)
+            .cloned();
+        let template = default_template(&params.game_id);
+        if target.is_none() && template.is_none() {
+            return Err(IpcError::new(
+                "game_not_found",
+                "That game isn't available on this station.",
+            ));
+        }
+        let is_panel_assigned = panel_ids.contains(&params.game_id);
+        let now = iso(self.clock.now());
+
+        if is_panel_assigned && connected {
+            if let Some(api) = self.resolve_api() {
+                let request = GameInstallationRequest {
+                    exe_path: exe_path.to_string(),
+                    working_dir: working_dir.map(ToString::to_string),
+                    launch_args: launch_args.map(ToString::to_string),
+                };
+                let response = api
+                    .report_game_installation(&params.game_id, request)
+                    .await
+                    .map_err(map_install_api_error)?;
+                if !response.accepted {
+                    return Err(IpcError::new(
+                        "setup_save_failed",
+                        "GGDesk did not accept that game path. Try again.",
+                    ));
+                }
+                let stored_source = match response.path_source.as_deref() {
+                    Some("panel") => "panel",
+                    _ => "device",
+                };
+                {
+                    let mut guard = lock_store(&self.store);
+                    guard
+                        .save_game_path(
+                            &params.game_id,
+                            exe_path,
+                            working_dir,
+                            launch_args,
+                            stored_source,
+                            &now,
+                        )
+                        .map_err(ipc_storage_error)?;
+                    guard
+                        .journal(
+                            "setup.game_path_saved",
+                            Some(&params.game_id),
+                            &serde_json::json!({
+                                "game_id": params.game_id,
+                                "path_source": "panel",
+                                "saved": true,
+                            }),
+                        )
+                        .map_err(ipc_storage_error)?;
+                }
+                return Ok(SetupSetGamePathResult {
+                    game_id: params.game_id.clone(),
+                    saved: true,
+                    path_source: "panel".to_string(),
+                });
+            }
+        }
+
+        // Local/default template or panel game while offline: persist both the
+        // local game metadata and the executable path locally.
+        let existing_local = {
+            let guard = lock_store(&self.store);
+            guard
+                .local_game(&params.game_id)
+                .map_err(ipc_storage_error)?
+        };
+        let (installation_id, name, artwork_url, description, enabled) = match &target {
+            Some(record) => (
+                existing_local
+                    .as_ref()
+                    .map(|local| local.installation_id.clone())
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| record.installation_id.clone()),
+                record.name.clone(),
+                record.artwork_url.clone(),
+                record.description.clone(),
+                record.enabled,
+            ),
+            None => {
+                let template = template.as_ref().ok_or_else(|| {
+                    IpcError::new(
+                        "game_not_found",
+                        "That game isn't available on this station.",
+                    )
+                })?;
+                (
+                    existing_local
+                        .as_ref()
+                        .map(|local| local.installation_id.clone())
+                        .filter(|id| !id.trim().is_empty())
+                        .unwrap_or_else(|| template.installation_id.to_string()),
+                    template.name.to_string(),
+                    template.artwork_url.map(ToString::to_string),
+                    Some(template.description.to_string()),
+                    true,
+                )
+            }
+        };
+        {
+            let mut guard = lock_store(&self.store);
+            guard
+                .upsert_local_game(&LocalGameInput {
+                    game_id: params.game_id.clone(),
+                    installation_id,
+                    name,
+                    artwork_url,
+                    description,
+                    enabled,
+                    updated_at: now.clone(),
+                })
+                .map_err(ipc_storage_error)?;
+            guard
+                .save_game_path(
+                    &params.game_id,
+                    exe_path,
+                    working_dir,
+                    launch_args,
+                    "local",
+                    &now,
+                )
+                .map_err(ipc_storage_error)?;
+            guard
+                .journal(
+                    "setup.game_path_saved",
+                    Some(&params.game_id),
+                    &serde_json::json!({
+                        "game_id": params.game_id,
+                        "path_source": "local",
+                        "saved": true,
+                    }),
+                )
+                .map_err(ipc_storage_error)?;
+        }
+        Ok(SetupSetGamePathResult {
+            game_id: params.game_id.clone(),
+            saved: true,
+            path_source: "local".to_string(),
+        })
+    }
+
+    async fn setup_complete(
+        &self,
+        params: &SetupCompleteParams,
+    ) -> Result<SetupCompleteResult, IpcError> {
+        params.validate()?;
+        let pc_id = self.require_connected_pc()?;
+        let effective = {
+            let guard = lock_store(&self.store);
+            guard
+                .list_effective_games(&pc_id)
+                .map_err(ipc_storage_error)?
+        };
+        let added: HashSet<&str> = effective
+            .iter()
+            .filter(|record| record.path_added())
+            .map(|record| record.game_id.as_str())
+            .collect();
+        let incomplete = || {
+            IpcError::new(
+                "setup_incomplete",
+                "Add a game path before finishing setup.",
+            )
+        };
+        if added.is_empty() {
+            return Err(incomplete());
+        }
+        if let Some(ids) = &params.game_ids {
+            if !ids.is_empty() && ids.iter().any(|id| !added.contains(id.as_str())) {
+                return Err(incomplete());
+            }
+        }
+        let now = iso(self.clock.now());
+        {
+            let mut guard = lock_store(&self.store);
+            guard
+                .mark_setup_completed(&now)
+                .map_err(ipc_storage_error)?;
+            guard
+                .journal(
+                    "setup.completed",
+                    Some(&pc_id),
+                    &serde_json::json!({
+                        "games_with_paths": added.len(),
+                        "selected_games": params.game_ids.as_ref().map(Vec::len).unwrap_or(0),
+                    }),
+                )
+                .map_err(ipc_storage_error)?;
+        }
+        Ok(SetupCompleteResult { completed: true })
     }
 }
 

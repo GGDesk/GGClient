@@ -1,9 +1,14 @@
 import type {
+  AgentStatus,
   Customer,
   Game,
   LockdownStatus,
   MaintenanceState,
   PcStatus,
+  SetupGame,
+  SetupGamesResult,
+  SetupState,
+  SetupWorkspaceInfo,
   StaffLockResult,
   StaffUnlockArgs,
   StaffUnlockResult,
@@ -27,10 +32,8 @@ const SEEDED_CUSTOMER: Customer = {
   },
 };
 
-const SEEDED_STATION = {
-  station_name: "GGDesk · Station 04",
-  status: "available" as PcStatus,
-};
+const SEEDED_CAFE_NAME = "Neon Arcade";
+const SEEDED_STATION_NAME = "GGDesk · Station 04";
 
 const SEEDED_GAMES: Game[] = [
   {
@@ -89,6 +92,70 @@ const SEEDED_GAMES: Game[] = [
   },
 ];
 
+/** Default templates shown by the setup preview when the panel list is empty. */
+const SETUP_TEMPLATES: SetupGame[] = [
+  {
+    game_id: "default-valorant",
+    installation_id: "inst-default-valorant",
+    name: "Valorant",
+    artwork_url: "https://media.valorant-api.com/maps/7eaecc1b-4337-bbf6-6ab9-04b8f06b3319/splash.png",
+    description: "Tactical 5v5 character-based shooter. Attack or defend with precise gunplay and abilities.",
+    enabled: true,
+    path_added: false,
+    path_source: null,
+  },
+  {
+    game_id: "default-cs2",
+    installation_id: "inst-default-cs2",
+    name: "Counter-Strike 2",
+    artwork_url: "https://cdn.cloudflare.steamstatic.com/steam/apps/730/library_hero.jpg",
+    description: "Tactical 5v5 shooter. Plant, defuse, and win the round with your squad.",
+    enabled: true,
+    path_added: false,
+    path_source: null,
+  },
+  {
+    game_id: "default-gtav",
+    installation_id: "inst-default-gtav",
+    name: "GTA V",
+    artwork_url: "https://cdn.cloudflare.steamstatic.com/steam/apps/271590/library_hero.jpg",
+    description: "Open-world crime saga. Switch between Michael, Franklin and Trevor across Los Santos.",
+    enabled: true,
+    path_added: false,
+    path_source: null,
+  },
+  {
+    game_id: "default-fortnite",
+    installation_id: "inst-default-fortnite",
+    name: "Fortnite",
+    artwork_url: null,
+    description: "Drop in, build, and battle to be the last one standing in this battle royale.",
+    enabled: true,
+    path_added: false,
+    path_source: null,
+  },
+  {
+    game_id: "default-apex-legends",
+    installation_id: "inst-default-apex-legends",
+    name: "Apex Legends",
+    artwork_url: "https://cdn.cloudflare.steamstatic.com/steam/apps/1172470/library_hero.jpg",
+    description: "Squad-based hero battle royale. Choose a Legend, drop in, and outlast the lobby.",
+    enabled: true,
+    path_added: false,
+    path_source: null,
+  },
+  {
+    game_id: "default-dota-2",
+    installation_id: "inst-default-dota-2",
+    name: "Dota 2",
+    artwork_url: "https://cdn.cloudflare.steamstatic.com/steam/apps/570/library_hero.jpg",
+    description: "Two teams of five battle to destroy the enemy Ancient in this multiplayer strategy game.",
+    enabled: true,
+    path_added: false,
+    path_source: null,
+  },
+];
+
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -99,9 +166,31 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+const SETUP_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+/** Portable preview-only absolute-path validation (mirrors the agent IPC). */
+function isValidSetupPath(raw: string, requireFile: boolean): boolean {
+  const value = raw.trim();
+  if (!value || value.length > 512 || [...value].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) {
+    return false;
+  }
+  const driveAbsolute = /^[A-Za-z]:[\\/]/.test(value);
+  const uncAbsolute = value.startsWith("\\\\") && value.length > 2;
+  const posixAbsolute = value.startsWith("/");
+  if (!driveAbsolute && !uncAbsolute && !posixAbsolute) return false;
+  const parts = value.split(/[\\/]/).filter((part) => part.length > 0);
+  const prefixOnly = parts.length === 0 || (driveAbsolute && parts.length <= 1) || (uncAbsolute && parts.length <= 1);
+  if (prefixOnly) return false;
+  if (parts.some((part) => part === "." || part === "..")) return false;
+  if (requireFile && (value.endsWith("/") || value.endsWith("\\"))) return false;
+  return true;
+}
+
 export interface MockBackendOptions {
   /** When true, starts on an already signed-in seeded session (`?preview=home`). */
   autoSession?: boolean;
+  /** When true, starts with setup required (`?preview=setup`). */
+  needsSetup?: boolean;
 }
 
 const PREVIEW_MAINTENANCE_DURATION_S = 900;
@@ -113,11 +202,17 @@ export class MockBackend {
   private customer: Customer;
   private maintenanceState: MaintenanceState = "idle";
   private maintenanceExpiresAt: string | null = null;
+  private setupNeedsSetup: boolean;
+  private setupCompleted: boolean;
+  private setupWorkspace: SetupWorkspaceInfo | null = null;
+  private setupPaths: Map<string, string> = new Map();
 
   constructor(options: MockBackendOptions = {}) {
     this.signedIn = options.autoSession === true;
     this.customer = clone(SEEDED_CUSTOMER);
-    // Keep the seeded wallet in sync if a previous preview changed it.
+    this.setupNeedsSetup = options.needsSetup === true;
+    this.setupCompleted = !this.setupNeedsSetup;
+    this.setupWorkspace = this.setupNeedsSetup ? null : { slug: "neon-arcade", name: SEEDED_CAFE_NAME };
   }
 
   async login_customer(args: { identifier: string; password: string }): Promise<{ customer: Customer }> {
@@ -145,14 +240,112 @@ export class MockBackend {
     return { customer: clone(this.customer) };
   }
 
-  async get_agent_status(): Promise<{ station_name: string; status: PcStatus }> {
+  async get_agent_status(): Promise<AgentStatus> {
     await wait(420);
-    return { ...SEEDED_STATION };
+    return {
+      station_name: SEEDED_STATION_NAME,
+      status: "available" as PcStatus,
+      workspace_name: this.setupWorkspace?.name ?? SEEDED_CAFE_NAME,
+      needs_setup: this.setupNeedsSetup,
+      setup_completed: this.setupCompleted,
+    };
   }
 
   async list_games(): Promise<{ games: Game[] }> {
     await wait(620);
     return { games: clone(SEEDED_GAMES) };
+  }
+
+  private setupGames(): SetupGame[] {
+    return SETUP_TEMPLATES.map((template) => {
+      const configured = this.setupPaths.has(template.game_id);
+      return {
+        ...clone(template),
+        path_added: configured,
+        path_source: configured ? "local" : null,
+      };
+    });
+  }
+
+  async get_setup_state(): Promise<SetupState> {
+    await wait(260);
+    const connected = this.setupWorkspace !== null;
+    return {
+      needs_setup: this.setupNeedsSetup,
+      workspace: connected ? clone(this.setupWorkspace) : null,
+      games: connected ? this.setupGames() : [],
+    };
+  }
+
+  async get_setup_games(): Promise<SetupGamesResult> {
+    await wait(420);
+    if (!this.setupWorkspace) {
+      throw { code: "workspace_not_connected", message: "Connect your workspace before continuing setup." };
+    }
+    return { games: this.setupGames() };
+  }
+
+  async setup_connect_workspace(args: { workspace_slug: string; device_token: string }): Promise<{
+    connected: boolean;
+    workspace: { name: string; slug: string };
+    station_name: string;
+  }> {
+    await wait(620);
+    const slug = args.workspace_slug.trim();
+    const token = args.device_token.trim();
+    if (!SETUP_SLUG_PATTERN.test(slug) || !token || token.length > 4096) {
+      throw { code: "invalid_request", message: "Check the workspace slug and device token." };
+    }
+    if (token.length < 8 || token.toLowerCase() === "invalid-token") {
+      throw { code: "workspace_connect_failed", message: "Workspace or device token is invalid." };
+    }
+    const normalizedSlug = slug.toLowerCase();
+    this.setupWorkspace = { slug: normalizedSlug, name: SEEDED_CAFE_NAME };
+    this.setupNeedsSetup = true;
+    return {
+      connected: true,
+      workspace: { name: SEEDED_CAFE_NAME, slug: normalizedSlug },
+      station_name: SEEDED_STATION_NAME,
+    };
+  }
+
+  async setup_set_game_path(args: { game_id: string; exe_path: string }): Promise<{
+    game_id: string;
+    saved: boolean;
+    path_source: string;
+  }> {
+    await wait(460);
+    if (!this.setupWorkspace) {
+      throw { code: "workspace_not_connected", message: "Connect your workspace before continuing setup." };
+    }
+    const template = SETUP_TEMPLATES.find((game) => game.game_id === args.game_id);
+    if (!template) {
+      throw { code: "game_not_found", message: "That game isn't available on this station." };
+    }
+    const exePath = args.exe_path.trim();
+    if (!isValidSetupPath(exePath, true)) {
+      throw { code: "invalid_request", message: "Enter a full path to the game executable." };
+    }
+    this.setupPaths.set(template.game_id, exePath);
+    return { game_id: template.game_id, saved: true, path_source: "local" };
+  }
+
+  async setup_complete(args?: { game_ids?: string[] | null }): Promise<{ completed: boolean }> {
+    await wait(440);
+    if (!this.setupWorkspace) {
+      throw { code: "workspace_not_connected", message: "Connect your workspace before continuing setup." };
+    }
+    const configured = new Set(this.setupPaths.keys());
+    if (configured.size === 0) {
+      throw { code: "setup_incomplete", message: "Add a game path before finishing setup." };
+    }
+    const selected = args?.game_ids?.filter((id) => id.trim().length > 0) ?? [];
+    if (selected.length > 0 && selected.some((id) => !configured.has(id))) {
+      throw { code: "setup_incomplete", message: "Add a game path before finishing setup." };
+    }
+    this.setupNeedsSetup = false;
+    this.setupCompleted = true;
+    return { completed: true };
   }
 
   async launch_game(args: { game_id: string; installation_id: string }): Promise<Record<string, unknown>> {

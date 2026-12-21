@@ -1,4 +1,4 @@
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub const V1_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -139,6 +139,54 @@ CREATE TABLE IF NOT EXISTS lockdown_state (
     last_applied_at TEXT,
     last_applied_actions_json TEXT,
     last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+"#;
+
+/// Schema v3 adds the cached workspace/café identity used by the kiosk status
+/// bar and the first-run setup state. Game executable paths are kept only in
+/// these local tables and are never exposed over IPC or written to logs.
+pub const V3_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS workspace_cache (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    tenant_slug TEXT,
+    tenant_name TEXT,
+    branch_name TEXT,
+    pc_name TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS game_paths (
+    game_id TEXT PRIMARY KEY,
+    exe_path TEXT NOT NULL,
+    working_dir TEXT,
+    launch_args TEXT,
+    path_source TEXT NOT NULL
+        CHECK (path_source IN ('panel', 'local', 'device')),
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_games (
+    game_id TEXT PRIMARY KEY,
+    installation_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    artwork_url TEXT,
+    description TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_games (
+    game_id TEXT PRIMARY KEY,
+    installation_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    artwork_url TEXT,
+    description TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    exe_path TEXT,
+    working_dir TEXT,
+    launch_args TEXT,
+    path_source TEXT,
     updated_at TEXT NOT NULL
 );
 "#;

@@ -94,10 +94,36 @@ pub async fn provision(
 
     // Validate first: nothing is persisted for a rejected token.
     let me = api.me().await?;
+    persist_provisioning(store, &me, config, token, protector, clock)
+}
+
+/// Persists an already-validated `/device/me` response (used by both the CLI
+/// `provision` command and the kiosk first-run setup wizard). Nothing is
+/// persisted if any validation fails.
+pub(crate) fn persist_provisioning(
+    store: &SharedStore,
+    me: &DeviceMeResponse,
+    config: &Config,
+    token: &[u8],
+    protector: &dyn ggclient_agent_storage::SecretProtector,
+    clock: &dyn Clock,
+) -> Result<Provisioning, CoreError> {
+    let token_text = std::str::from_utf8(token)
+        .map_err(|_| CoreError::Config("device token must be valid UTF-8 text".into()))?;
+    let token = token_text.trim().as_bytes();
+    if token.is_empty() {
+        return Err(CoreError::Config("device token must not be empty".into()));
+    }
+    if token.iter().any(|b| b.is_ascii_control()) {
+        return Err(CoreError::Config(
+            "device token must not contain control characters".into(),
+        ));
+    }
+
     let now = iso(clock.now());
     let pc_id = me.pc.id.to_string();
-    let games: Vec<GameAssignmentInput> = mapping_games(&me);
-    let commands: Vec<CommandInput> = mapping_commands(&me, &now);
+    let games: Vec<GameAssignmentInput> = mapping_games(me);
+    let commands: Vec<CommandInput> = mapping_commands(me, &now);
     let pc_raw_json = serde_json::to_string(&me.pc)?;
     let active_session_json = me
         .pc
@@ -116,6 +142,7 @@ pub async fn provision(
         &games,
         &commands,
     )?;
+    cache_workspace_from_me(&mut guard, me, &now)?;
     let input = ProvisioningInput {
         pc_id: pc_id.clone(),
         tenant_id: me.pc.tenant_id.to_string(),
@@ -141,6 +168,15 @@ pub async fn provision(
             "pending_commands": commands.len(),
         }),
     )?;
+    guard.journal(
+        "workspace.cache_updated",
+        Some(&pc_id),
+        &json!({
+            "tenant_slug": cached_tenant_slug(me),
+            "tenant_name": cached_tenant_name(me),
+            "branch_name": cached_branch_name(me),
+        }),
+    )?;
     drop(guard);
     tracing::info!(
         pc_id = %provisioning.pc_id,
@@ -151,6 +187,44 @@ pub async fn provision(
         "provisioning stored"
     );
     Ok(provisioning)
+}
+
+fn cached_tenant_slug(me: &DeviceMeResponse) -> Option<&str> {
+    me.tenant
+        .as_ref()
+        .map(|tenant| tenant.slug.trim())
+        .filter(|slug| !slug.is_empty())
+}
+
+fn cached_tenant_name(me: &DeviceMeResponse) -> Option<&str> {
+    me.tenant
+        .as_ref()
+        .map(|tenant| tenant.name.trim())
+        .filter(|name| !name.is_empty())
+}
+
+fn cached_branch_name(me: &DeviceMeResponse) -> Option<&str> {
+    me.branch
+        .as_ref()
+        .map(|branch| branch.name.trim())
+        .filter(|name| !name.is_empty())
+}
+
+/// Updates the cached café/workspace identity from a `/device/me` response.
+/// `None` fields preserve the previous cache entry.
+pub(crate) fn cache_workspace_from_me(
+    guard: &mut ggclient_agent_storage::StateStore,
+    me: &DeviceMeResponse,
+    at: &str,
+) -> Result<(), CoreError> {
+    guard.update_workspace_cache(
+        cached_tenant_slug(me),
+        cached_tenant_name(me),
+        cached_branch_name(me),
+        Some(me.pc.name.as_str()),
+        at,
+    )?;
+    Ok(())
 }
 
 fn mapping_games(me: &DeviceMeResponse) -> Vec<GameAssignmentInput> {
@@ -300,6 +374,7 @@ pub async fn sync_once(
             &games,
             &commands,
         )?;
+        cache_workspace_from_me(&mut guard, &me, &now)?;
         mark_api_success(&mut guard, "sync")?;
         guard.journal(
             "sync.applied",

@@ -4,7 +4,9 @@ use serde_json::Value;
 use crate::{
     EmptyParams, EndMaintenanceResult, GetLockdownStatusResult, GetStatusResult, IpcError,
     LaunchGameParams, LaunchGameResult, ListGamesResult, LockdownApplyParams, LockdownApplyResult,
-    LockdownRemoveResult, LockdownStatusResult, PingResult, Request, Response, StaffLockResult,
+    LockdownRemoveResult, LockdownStatusResult, PingResult, Request, Response, SetupCompleteParams,
+    SetupCompleteResult, SetupConnectParams, SetupConnectResult, SetupGamesResult,
+    SetupSetGamePathParams, SetupSetGamePathResult, SetupStateResult, StaffLockResult,
     StaffUnlockParams, StaffUnlockResult, AGENT_VERSION, CLIENT_KIND_ADMIN, CLIENT_KIND_KIOSK,
 };
 
@@ -92,6 +94,45 @@ pub trait IpcHandler: Send + Sync {
         Err(IpcError::unsupported_method("get_lockdown_status"))
     }
 
+    /// Returns whether first-run setup is needed, the cached workspace
+    /// identity and currently configured games. Kiosk-safe: no paths.
+    async fn get_setup_state(&self) -> Result<SetupStateResult, IpcError> {
+        Err(IpcError::unsupported_method("get_setup_state"))
+    }
+
+    /// Validates the supplied device token against `GET /device/me` and, on
+    /// match, persists provisioning + cached café identity.
+    async fn setup_connect_workspace(
+        &self,
+        _params: &SetupConnectParams,
+    ) -> Result<SetupConnectResult, IpcError> {
+        Err(IpcError::unsupported_method("setup_connect_workspace"))
+    }
+
+    /// Lists enabled workspace games for the setup wizard, falling back to
+    /// default templates when the panel list is empty.
+    async fn get_setup_games(&self) -> Result<SetupGamesResult, IpcError> {
+        Err(IpcError::unsupported_method("get_setup_games"))
+    }
+
+    /// Saves an executable path for a panel game (reported to the API when
+    /// connected) or a local/default template game. Never returns the path.
+    async fn setup_set_game_path(
+        &self,
+        _params: &SetupSetGamePathParams,
+    ) -> Result<SetupSetGamePathResult, IpcError> {
+        Err(IpcError::unsupported_method("setup_set_game_path"))
+    }
+
+    /// Marks first-run setup complete after a workspace is connected and at
+    /// least one game has an added path. Idempotent.
+    async fn setup_complete(
+        &self,
+        _params: &SetupCompleteParams,
+    ) -> Result<SetupCompleteResult, IpcError> {
+        Err(IpcError::unsupported_method("setup_complete"))
+    }
+
     async fn lockdown_status(&self) -> Result<LockdownStatusResult, IpcError> {
         Err(IpcError::unsupported_method("lockdown_status"))
     }
@@ -125,6 +166,11 @@ pub enum MethodKind {
     LockdownApply,
     LockdownRemove,
     EndMaintenance,
+    SetupState,
+    SetupConnectWorkspace,
+    SetupGames,
+    SetupSetGamePath,
+    SetupComplete,
 }
 
 impl MethodKind {
@@ -141,6 +187,11 @@ impl MethodKind {
             "lockdown_apply" => Ok(MethodKind::LockdownApply),
             "lockdown_remove" => Ok(MethodKind::LockdownRemove),
             "end_maintenance" => Ok(MethodKind::EndMaintenance),
+            "get_setup_state" => Ok(MethodKind::SetupState),
+            "setup_connect_workspace" => Ok(MethodKind::SetupConnectWorkspace),
+            "get_setup_games" => Ok(MethodKind::SetupGames),
+            "setup_set_game_path" => Ok(MethodKind::SetupSetGamePath),
+            "setup_complete" => Ok(MethodKind::SetupComplete),
             other => Err(IpcError::unsupported_method(other)),
         }
     }
@@ -155,7 +206,12 @@ impl MethodKind {
             | MethodKind::LaunchGame
             | MethodKind::StaffUnlock
             | MethodKind::StaffLock
-            | MethodKind::GetLockdownStatus => Some(CLIENT_KIND_KIOSK),
+            | MethodKind::GetLockdownStatus
+            | MethodKind::SetupState
+            | MethodKind::SetupConnectWorkspace
+            | MethodKind::SetupGames
+            | MethodKind::SetupSetGamePath
+            | MethodKind::SetupComplete => Some(CLIENT_KIND_KIOSK),
             MethodKind::LockdownStatus
             | MethodKind::LockdownApply
             | MethodKind::LockdownRemove
@@ -204,6 +260,45 @@ fn parse_lockdown_apply_params(
     method: &str,
 ) -> Result<LockdownApplyParams, IpcError> {
     let parsed: LockdownApplyParams = serde_json::from_value(params.clone())
+        .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
+    parsed.validate()?;
+    Ok(parsed)
+}
+
+fn parse_setup_connect_params(
+    params: &Value,
+    method: &str,
+) -> Result<SetupConnectParams, IpcError> {
+    let parsed: SetupConnectParams = serde_json::from_value(params.clone())
+        .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
+    parsed.validate()?;
+    Ok(parsed)
+}
+
+fn parse_setup_set_game_path_params(
+    params: &Value,
+    method: &str,
+) -> Result<SetupSetGamePathParams, IpcError> {
+    let parsed: SetupSetGamePathParams = serde_json::from_value(params.clone())
+        .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
+    parsed.validate()?;
+    Ok(parsed)
+}
+
+fn parse_setup_complete_params(
+    params: &Value,
+    method: &str,
+) -> Result<SetupCompleteParams, IpcError> {
+    let value = match params {
+        Value::Null => serde_json::json!({}),
+        Value::Object(_) => params.clone(),
+        _ => {
+            return Err(IpcError::invalid_request(format!(
+                "invalid params for {method}: expected an object"
+            )))
+        }
+    };
+    let parsed: SetupCompleteParams = serde_json::from_value(value)
         .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
     parsed.validate()?;
     Ok(parsed)
@@ -285,7 +380,12 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
         | MethodKind::LockdownStatus
         | MethodKind::LockdownApply
         | MethodKind::LockdownRemove
-        | MethodKind::EndMaintenance => Response::error(
+        | MethodKind::EndMaintenance
+        | MethodKind::SetupState
+        | MethodKind::SetupConnectWorkspace
+        | MethodKind::SetupGames
+        | MethodKind::SetupSetGamePath
+        | MethodKind::SetupComplete => Response::error(
             id,
             IpcError::new(
                 "invalid_request",
@@ -383,6 +483,54 @@ pub async fn dispatch_request_async(handler: &dyn IpcHandler, req: Request) -> R
                 return Response::error(id, err);
             }
             match handler.end_maintenance().await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::SetupState => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.get_setup_state().await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::SetupConnectWorkspace => {
+            let params = match parse_setup_connect_params(&req.params, &req.method) {
+                Ok(params) => params,
+                Err(err) => return Response::error(id, err),
+            };
+            match handler.setup_connect_workspace(&params).await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::SetupGames => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.get_setup_games().await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::SetupSetGamePath => {
+            let params = match parse_setup_set_game_path_params(&req.params, &req.method) {
+                Ok(params) => params,
+                Err(err) => return Response::error(id, err),
+            };
+            match handler.setup_set_game_path(&params).await {
+                Ok(result) => encode_result(id, &req.method, &result),
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::SetupComplete => {
+            let params = match parse_setup_complete_params(&req.params, &req.method) {
+                Ok(params) => params,
+                Err(err) => return Response::error(id, err),
+            };
+            match handler.setup_complete(&params).await {
                 Ok(result) => encode_result(id, &req.method, &result),
                 Err(err) => Response::error(id, err),
             }

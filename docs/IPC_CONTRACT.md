@@ -57,8 +57,11 @@ Error codes: `invalid_request`, `unauthorized_client`, `unsupported_method`,
 `lockdown_not_installed`, `unsupported_platform`, `unsupported_edition`,
 `invalid_kiosk_exe`, `lockdown_error`, plus the existing
 `no_active_session`, `game_not_found`, `game_not_installed`, `launch_failed`,
-`session_expired`. The Kiosk UI must render these codes without crashing; no
-raw paths, stack traces or OS error details cross IPC.
+`session_expired`, and the first-run setup codes
+`workspace_connect_failed`, `workspace_not_connected`, `workspace_unavailable`,
+`path_not_found`, `invalid_path`, `game_not_assigned`, `setup_save_failed`,
+`setup_incomplete`, `setup_unavailable`. The Kiosk UI must render these codes
+without crashing; no raw paths, stack traces or OS error details cross IPC.
 
 ## Methods
 
@@ -72,8 +75,13 @@ raw paths, stack traces or OS error details cross IPC.
 
 | Method | Params | Result |
 |---|---|---|
-| `get_status` | `{}` | `{pc_id, tenant_id, branch_id, pc_name, pc_status, last_heartbeat_server_time, next_heartbeat_in_s, api_reachable, games_cached: int, pending_commands: int}` (requires provisioning + readable token) |
-| `list_games` | `{}` | `{games: [{game_id, installation_id, name, artwork_url, description, enabled, health: "unknown"\|"valid"\|"missing"\|"invalid_path"}]}` from the cached server snapshot; never includes executable paths/arguments |
+| `get_status` | `{}` | `{pc_id, tenant_id, branch_id, pc_name, pc_status, last_heartbeat_server_time, next_heartbeat_in_s, api_reachable, games_cached: int, pending_commands: int, workspace_name, needs_setup: bool, setup_completed: bool}` (requires provisioning + readable token). `workspace_name` is the cached café/tenant name and falls back to `GGDesk Station` only when unknown; `needs_setup` is derived from persisted setup state |
+| `list_games` | `{}` | `{games: [{game_id, installation_id, name, artwork_url, description, enabled, health: "unknown"\|"valid"\|"missing"\|"invalid_path"}]}` — **only games with an added effective executable path** (panel-assigned games with a path from panel/device/local override, or local template games staff configured). Cached server/library metadata; never includes executable paths/arguments |
+| `get_setup_state` | `{}` | `{needs_setup: bool, workspace: {slug?, name?}\|null, games: [{game_id, installation_id, name, artwork_url, description, enabled, path_added: bool, path_source: "panel"\|"device"\|"local"\|null}]}`. Every setup state call is kiosk-safe: no executable paths, working directories, launch arguments or tokens |
+| `get_setup_games` | `{}` | `{games: [...]}` with the same safe card shape. Requires a connected workspace (`workspace_not_connected`). Calls `GET /device/workspace` when connected: returns enabled panel games (with `path_added` true when an effective `exe_path` exists, `path_source` `panel` or `device`) plus local template games with a saved path; if the panel list is empty it returns default templates (Valorant, Counter-Strike 2, GTA V, Fortnite, Apex Legends, Dota 2; ids `default-valorant`, `default-cs2`, `default-gtav`, `default-fortnite`, `default-apex-legends`, `default-dota-2`) with `path_added` false unless configured locally. Offline/unreachable API falls back to the local cache (`workspace_unavailable`/`api_unreachable` when no cache is available) |
+| `setup_connect_workspace` | `{workspace_slug, device_token}` (`deny_unknown_fields`) | Validates via `GET /device/me`: requires the returned `tenant.slug` to match `workspace_slug` case-insensitively. Mismatch/invalid token → generic `workspace_connect_failed` (message `Workspace or device token is invalid.`) and **no token is stored**. Success stores provisioning + token via the existing `provision()` / secret protector, caches tenant slug/name/branch, journals `setup.workspace_connected` and returns `{connected: true, workspace: {name, slug}, station_name}` |
+| `setup_set_game_path` | `{game_id, exe_path, working_dir?, launch_args?}` (`deny_unknown_fields`) | Validates `game_id` and an absolute executable path (`X:\...`/`X:/...`, UNC `\\server\share\...` or POSIX `/...` for dev), 1–512 chars, no control chars, no `.`/`..` components, no trailing separator; optional `working_dir` (absolute dir) and `launch_args` (≤1024 chars, no control chars). On Windows checks the executable exists (`path_not_found`); portable tests inject a path checker. Connected + panel-assigned game → forwards `PUT /device/games/{game_id}/installation` (404 → `game_not_assigned`, 422 → `invalid_path`, `accepted: false` → `setup_save_failed`), persists the local override and returns `{game_id, saved: true, path_source: "panel"}`. Default/local template or offline → persists a local game entry + path locally and returns `path_source: "local"`. The stored path is **never** returned |
+| `setup_complete` | `{}` (or `{game_ids?: [string]}`; `deny_unknown_fields`) | Requires a connected workspace (`workspace_not_connected`) and at least one game with an added path (`setup_incomplete`); when `game_ids` is supplied every ID must have an added path. Persists the completed flag, journals `setup.completed`, returns `{completed: true}`. Idempotent when re-run |
 | `launch_game` | `{game_id, installation_id}` | `{launched: true, game_id}`; the agent revalidates against its snapshot + filesystem and launches only assigned executables |
 | `staff_unlock` | `{email, password, reason?}` | `{authorization_id, staff_name, expires_at, duration_s, state: "maintenance_pending"}` |
 | `staff_lock` | `{}` (literal empty object) | `{state: "relocking"}` |
@@ -138,6 +146,38 @@ Not yet implemented (return `unsupported_method`):
 - Requires provisioning + readable token. Reads the persisted lockdown record
   only; never exposes `kiosk_exe`, `kiosk_sid`, snapshots or errors.
 
+### First-run setup rules
+
+- All five setup methods are **kiosk-channel only** (kiosk `client_kind`);
+  the admin channel rejects them as `unsupported_method`. Parameter structs use
+  `deny_unknown_fields`; `Debug` redacts the device token and all path/arg
+  fields; error messages never echo supplied tokens or paths.
+- `workspace_slug`: trimmed 1–100 chars, starts with an ASCII letter/digit and
+  contains only ASCII letters, digits, `.`, `_` or `-`.
+- `device_token`: trimmed, non-empty, ≤ 4096 bytes, no control characters.
+- `setup_set_game_path` path rules: absolute Windows drive (`X:\` or `X:/`),
+  UNC (`\\server\share\...`) or POSIX (`/...`) path accepted for development;
+  must include at least one path component (drive/UNC root alone rejected),
+  no `.`/`..` components, no control characters, `exe_path` ≤ 512 chars and
+  must not end with a separator. `working_dir` follows the same rules as a
+  directory (`require_file = false`). `launch_args` is trimmed, optional,
+  ≤ 1024 chars, no control characters. On non-Windows hosts the real
+  filesystem existence check is a no-op; on Windows missing executables return
+  `path_not_found`. The portable validation and injected path checker are
+  unit-tested on Linux.
+- `setup_set_game_path` panel-assigned game IDs come from the live
+  `/device/workspace` list or cached `workspace_games`; default/local template
+  IDs (`default-*` or `local_games`) are saved locally. Unknown IDs →
+  `game_not_found`.
+- Journal events for setup (`setup.workspace_connected`,
+  `setup.game_path_saved`, `setup.completed`, `setup.workspace_games_cached`,
+  `workspace.cache_updated`) record IDs, sources, counts and flags only —
+  never tokens, executable paths or launch arguments.
+- Sync (`GET /device/me`) caches tenant slug/name/branch from `tenant`/`branch`
+  (preserving any previously cached value when the API omits it) and updates
+  `workspace_name` in `get_status`. Sync never overwrites locally saved
+  `game_paths` overrides.
+
 ### `lockdown_apply`
 
 - `kiosk_exe`: absolute Windows path (`X:\...` or `X:/...`), 1–512 characters,
@@ -166,9 +206,14 @@ Not yet implemented (return `unsupported_method`):
 
 ## Invariants
 
-- IPC can never request a path for games (only admin `lockdown_apply` supplies
-  the absolute kiosk executable), launch arguments, a shell command, a wallet
-  credit or a balance. There is no generic `exec`.
+- IPC can never **return** a path for games, launch arguments, a shell command,
+  a wallet credit or a balance. The single write-only exception is kiosk
+  `setup_set_game_path`: staff may submit one absolute executable path during
+  first-run setup, which is forwarded once to the agent (and `PUT
+  /device/games/{id}/installation` when panel-assigned) and never echoed back —
+  setup responses contain only `path_added`/`path_source` flags. Admin
+  `lockdown_apply` still supplies the absolute kiosk executable. There is no
+  generic `exec`.
 - The Kiosk is treated as untrusted-but-authenticated: even if the kiosk
   process is replaced by malware running as the kiosk user, the pipe DACL,
   process-identity check, channel isolation and allowlist confine it to the

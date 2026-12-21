@@ -12,7 +12,10 @@ IPC `staff_unlock`/`staff_lock`/`get_lockdown_status`) and Windows kiosk
 lockdown (Assigned Access Shell Launcher, Keyboard Filter, Winlogon autologon,
 WTS logoff, relock reboot, admin-only IPC channel and `lockdown` CLI). The
 customer-facing kiosk app lives in `apps/ggclient-kiosk/` (its own Tauri 2 +
-React/TypeScript workspace, not a member of the root workspace). Host-side game
+React/TypeScript workspace, not a member of the root workspace) and now includes
+the first-run setup wizard, café branding from the agent workspace cache,
+simplified customer sign-in and a library filtered to games with configured
+paths. Host-side game
 monitoring/stop, the Tauri updater, offline enforcement, code signing and
 installers remain later phases.
 
@@ -31,7 +34,7 @@ GGClient/
 ├── apps/ggclient-kiosk/           Tauri 2 + React/TS customer kiosk app (own workspace; see its README)
 ├── crates/
 │   ├── ggclient-api/              typed /api/v1/device client (reqwest + rustls)
-│   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, kiosk/admin IPC handlers, update loop, lockdown/maintenance state machine
+│   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, kiosk/admin IPC handlers, first-run setup + default game templates, update loop, lockdown/maintenance state machine
 │   ├── ggclient-agent-storage/    SQLite WAL state, migrations, token file, corruption recovery
 │   ├── ggclient-updater/          portable auto-update core: manifests, GitHub releases, SemVer, HTTPS policy, bounded download + SHA-256, staging, swap/rollback, restart orchestration
 │   ├── ggclient-ipc/              framing, dispatch, Unix dev socket, Windows named-pipe server
@@ -216,7 +219,7 @@ Overridable by `state_dir` or `GGDESK_STATE_DIR`.
 
 ```text
 state-dir/
-├── agent.db                  SQLite database (WAL while open; schema v2 with lockdown_state)
+├── agent.db                  SQLite database (WAL while open; schema v3 with setup / workspace cache + lockdown_state)
 ├── agent.db-wal / -shm       SQLite WAL files while the agent is running
 ├── agent.db.broken-<UTC ts>  Corrupt database moved aside during recovery
 ├── device-token.dpapi        Protected token file: DPAPI ciphertext on Windows;
@@ -243,9 +246,11 @@ into place; the backup is restored on swap or restart failure.
 `agent.db` stores the provisioning record, PC snapshot, game assignments,
 commands, ack outbox, `api_state` backoff counters, the local `journal` (audit
 of lifecycle/IPC/command/maintenance events), key-value metadata including
-`installation_id`, and (schema v2) the single-row `lockdown_state` with
-policy/keyboard-filter snapshots and maintenance state. Existing v1 databases
-migrate in place preserving all rows. The raw device token is **never** stored
+`installation_id`, `workspace_cache` (cached café/workspace identity),
+`game_paths`/`local_games`/`workspace_games` (first-run setup game paths and
+panel workspace metadata, schema v3), and the single-row `lockdown_state` with
+policy/keyboard-filter snapshots and maintenance state (schema v2). Existing v1
+and v2 databases migrate in place preserving all rows. The raw device token is **never** stored
 in SQLite, config or logs; only the protected file contains ciphertext and only
 its fingerprint is shown/recorded. Staff passwords are never stored, journaled
 or logged, and the generated `GGKiosk` password is never persisted at all (see
@@ -365,11 +370,58 @@ fail with `state-directory ACL hardening failed ...`; `provision` exits
 nonzero, Windows `service` mode refuses to start, and in contrast
 `ggclient-agent.exe run` logs the error loudly and continues.
 
-## Kiosk lockdown, audited staff maintenance and admin CLI
+## First-run setup, café branding and filtered game library
 
-Full design and limitations: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §3.5,
+The station can be set up from the kiosk itself; the `ggclient-agent provision`
+CLI remains supported and writes the same provisioning + workspace cache.
+
+1. **Startup routing.** The kiosk calls `get_setup_state` on launch. When
+   `needs_setup` is true it shows the two-step `SetupWizard`; otherwise it
+   shows customer sign-in. Once `setup_complete` succeeds, setup is permanently
+   marked complete (idempotent on re-run) and the kiosk transitions to login.
+   Maintenance/lockdown overlay restoration on reload is unchanged.
+2. **Connect workspace.** Staff enter the workspace slug and the device token
+   from GGDesk Panel. The agent validates them with `GET /device/me`, requires
+   `tenant.slug` to match the slug case-insensitively, and rejects any
+   mismatch or invalid token with the generic `workspace_connect_failed`
+   (`Workspace or device token is invalid.`) without storing the token. On
+   success the existing `provision()` flow persists the protected token and
+   caches tenant slug/name/branch; the wizard shows the café name from the
+   validated tenant. `get_status` exposes `workspace_name` (café/tenant name,
+   falling back to `GGDesk Station` only when unknown), `needs_setup` and
+   `setup_completed`; sync refreshes the cached café name without overwriting
+   local paths.
+3. **Game paths.** Step 2 lists games from `get_setup_games`: when connected
+   the agent calls `GET /device/workspace` and returns enabled panel games
+   with `path_added` true when an effective executable path exists. When the
+   panel list is empty it returns six curated default templates (Valorant,
+   Counter-Strike 2, GTA V, Fortnite, Apex Legends, Dota 2) with
+   `path_added: false` unless configured locally. Each card has an inline
+   executable path input; Save validates the path (absolute Windows drive/UNC
+   or POSIX for dev, 1–512 chars, no control chars or `..`, Windows existence
+   check — compile-checked only here, with an injectable path checker tested
+   portably). Panel-assigned games are forwarded to
+   `PUT /device/games/{game_id}/installation` while connected and always kept
+   as a local override (`path_source: "panel"`); default/local templates or
+   offline saves persist locally (`path_source: "local"`). The stored path is
+   never returned to the webview, logged or journaled. `Finish setup` stays
+   disabled until at least one path is added; `setup_complete` requires a
+   connected workspace and ≥ 1 added path.
+4. **Customer library.** `list_games` returns only games with an added
+   effective path — panel-assigned games with a panel/device/local path or
+   locally configured template games. When none are configured the kiosk shows
+   “No games configured yet, ask staff to add a game path in setup”.
+5. **Kiosk UI.** The login screen is just the sign-in form on a plain dark
+   background with a subtle Staff pill (maintenance reachable from sign-in).
+   The home top bar shows the café name as plain words (no logo tile/image,
+   truncated gracefully) from agent `workspace_name`; the library comes only
+   from `list_games`. Red is reserved for genuine errors.
+
+Full design and limitations: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §§3.5–3.6,
 [`docs/IPC_CONTRACT.md`](docs/IPC_CONTRACT.md), and
 [`docs/LOCAL_STATE.md`](docs/LOCAL_STATE.md).
+
+## Kiosk lockdown, audited staff maintenance and admin CLI
 
 ### Requirements
 
@@ -738,8 +790,11 @@ and the next cycle retries from persisted state.
 - Handshake: client sends `{"protocol":1,"client_kind":"kiosk"}` (existing
   kiosk clients keep this default); the admin CLI sends `client_kind: "admin"`.
   The server requires the kind matching its endpoint and rejects mismatches.
-- Kiosk channel: `ping`, `get_status`, `list_games`, `launch_game`,
-  `staff_unlock`, `staff_lock`, `get_lockdown_status`.
+- Kiosk channel: `ping`, `get_status`, `list_games` (only games with an added
+  effective path), `launch_game`, `get_setup_state`, `get_setup_games`,
+  `setup_connect_workspace`, `setup_set_game_path`, `setup_complete`,
+  `staff_unlock`, `staff_lock`, `get_lockdown_status`. All five `setup_*` /
+  `get_setup_*` methods are kiosk-only.
 - Admin channel: `ping`, `lockdown_status`, `lockdown_apply`, `lockdown_remove`,
   `end_maintenance`. Admin methods on the kiosk channel and kiosk-only methods
   on the admin channel return `unsupported_method`.
@@ -776,8 +831,14 @@ and the next cycle retries from persisted state.
   the DPAPI-encrypted `device-token.dpapi` inherits that restricted DACL.
   Non-Windows builds log `harden_directory_acl` as a Windows-only no-op.
 - SQLite uses WAL mode, foreign keys, `busy_timeout`, and transactional
-  schema migrations via `PRAGMA user_version` (current v2 matches
-  `docs/LOCAL_STATE.md`).
+  schema migrations via `PRAGMA user_version` (current v3 matches
+  `docs/LOCAL_STATE.md`). Game executable paths live only in local SQLite
+  (`game_paths`/`workspace_games`/`game_assignments`) and are never returned
+  over IPC or written to logs/journal. First-run `setup_set_game_path` is the
+  single write-only path-bearing IPC request; its responses carry only
+  `path_added`/`path_source`. The device token submitted to
+  `setup_connect_workspace` is validated, then stored only via the existing
+  protected token file and dropped; it is never journaled or echoed.
 - Staff passwords are never logged, audited, journaled, stored in SQLite or
   included in `Debug`/IPC errors. The `GGKiosk` account password is generated
   from the OS RNG, passed only to `NetUserSetInfo` and the LSA `DefaultPassword`
@@ -920,7 +981,17 @@ not verified until a Windows run/CI confirms it:
 
 ## Verification performed on Linux (Phase 1 + ACL + auto-update follow-up)
 
+**Current first-run setup / café branding / filtered library verification (2026-12-21):**
+
 - `cargo fmt --all -- --check` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace` — all suites green (8 + 63 + 13 + 12 + 9 + 22 + 13 = 140 tests including storage v3 migration/effective merge/path-preserving sync, API `workspace`/`report_game_installation`, IPC setup kiosk-only allowlist + strict validation + redaction, and agent-core setup integration: workspace connect validation/mismatch rejection, default templates when panel empty, path validation with injected path checker, `list_games` filtering, `setup_complete` gating, café name in `get_status`, sync preserving local paths).
+- `cargo check --workspace --target x86_64-pc-windows-gnu` — passed (Windows-only compile check, not Windows-tested).
+- Kiosk `pnpm typecheck && pnpm lint && pnpm build` — passed (48 modules).
+- Tauri `cargo check --manifest-path apps/ggclient-kiosk/src-tauri/Cargo.toml` and `cargo test --manifest-path apps/ggclient-kiosk/src-tauri/Cargo.toml --lib` — passed, 12/12 tests (staff + setup validation, error sanitizing, kiosk-safe setup response normalization).
+- Headless Chromium preview against `dist/` on `127.0.0.1:4174` (server stopped, port closed): 59/59 checks passed at 1270×715 and 960×600 with no page overflow and no console errors; `?preview=setup` full wizard flow (empty/invalid/valid connect, six default templates, inline path errors, path added, Finish gating, transition to login with Staff pill), `?preview=home` unchanged seeded home with plain-text café name `Neon Arcade`, default `/` minimal login with subtle Staff pill opening the maintenance dialog and sign-in reaching home. See `apps/ggclient-kiosk/README.md` for details.
+
+The historical phase verification below is kept as originally recorded:
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean.
 - `cargo test --workspace` — 73 tests passed (0 failed, 0 ignored):
   - `ggclient-agent` binary: 4 (ACL failure policy: provision/service

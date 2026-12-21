@@ -6,15 +6,20 @@
 //! - Customer and staff passwords are forwarded once to the agent and never
 //!   logged, stored or echoed back. The staff password is dropped as soon as
 //!   the one-shot `staff_unlock` IPC request settles.
-//! - The only IPC methods the frontend can trigger are the nine commands below.
-//!   Game/installation identifiers and staff fields are validated here before
-//!   being sent to the local agent; the kiosk never sends or receives
-//!   filesystem paths. Staff IPC errors are re-worded here so raw agent
-//!   messages, paths or stack traces never reach the webview.
+//! - The only IPC methods the frontend can trigger are the commands in the
+//!   `invoke_handler` allowlist below (customer session, station status, game
+//!   library/launch, first-run setup and audited staff lockdown). Game /
+//!   installation / setup identifiers and staff fields are validated here
+//!   before being sent to the local agent. The kiosk frontend never receives
+//!   filesystem paths or device tokens: setup responses contain only
+//!   `path_added`/`path_source` flags, and setup request paths are forwarded
+//!   once to the local agent and never echoed back. Staff and setup IPC errors
+//!   are re-worded here so raw agent messages, paths or stack traces never
+//!   reach the webview.
 
-use std::sync::Mutex;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -41,7 +46,14 @@ const MAX_STAFF_PASSWORD_BYTES: usize = 256;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 200;
 const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_TOKEN_BYTES: usize = 4096;
-const STAFF_UNAVAILABLE_MESSAGE: &str = "Staff access is unavailable right now. Ask an administrator.";
+const MAX_SETUP_SLUG_CHARS: usize = 100;
+const MAX_SETUP_PATH_LEN: usize = 512;
+const MAX_SETUP_ARGS_LEN: usize = 1024;
+const MAX_SETUP_GAME_IDS: usize = 200;
+const STAFF_UNAVAILABLE_MESSAGE: &str =
+    "Staff access is unavailable right now. Ask an administrator.";
+const SETUP_UNAVAILABLE_MESSAGE: &str =
+    "Setup couldn't complete that step. Check the details and try again.";
 
 /// Typed error returned to the webview as `{ code, message }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -215,6 +227,9 @@ struct EmptyResponse {}
 struct AgentStatus {
     station_name: String,
     status: &'static str,
+    workspace_name: String,
+    needs_setup: bool,
+    setup_completed: bool,
 }
 
 #[derive(Serialize)]
@@ -231,6 +246,140 @@ struct AgentGame {
 #[derive(Serialize)]
 struct AgentGames {
     games: Vec<AgentGame>,
+}
+
+// First-run setup DTOs. Responses are normalized to kiosk-safe shapes: no
+// executable paths, working directories, launch arguments or device tokens.
+
+#[derive(Deserialize)]
+struct SetupStateWire {
+    needs_setup: bool,
+    #[serde(default)]
+    workspace: Option<SetupWorkspaceWire>,
+    #[serde(default)]
+    games: Vec<SetupGameWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetupWorkspaceWire {
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetupGameWire {
+    game_id: String,
+    #[serde(default)]
+    installation_id: String,
+    name: String,
+    #[serde(default)]
+    artwork_url: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    path_added: bool,
+    #[serde(default)]
+    path_source: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SetupGamesWire {
+    #[serde(default)]
+    games: Vec<SetupGameWire>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct SetupWorkspaceInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct SetupGameInfo {
+    game_id: String,
+    installation_id: String,
+    name: String,
+    artwork_url: Option<String>,
+    description: Option<String>,
+    enabled: bool,
+    path_added: bool,
+    path_source: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SetupState {
+    needs_setup: bool,
+    workspace: Option<SetupWorkspaceInfo>,
+    games: Vec<SetupGameInfo>,
+}
+
+#[derive(Serialize)]
+struct SetupGames {
+    games: Vec<SetupGameInfo>,
+}
+
+#[derive(Deserialize)]
+struct SetupConnectedWorkspaceWire {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    slug: String,
+}
+
+#[derive(Deserialize)]
+struct SetupConnectWire {
+    #[serde(default)]
+    connected: bool,
+    workspace: SetupConnectedWorkspaceWire,
+    #[serde(default)]
+    station_name: String,
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+struct SetupConnectedWorkspace {
+    name: String,
+    slug: String,
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+struct SetupConnectResult {
+    connected: bool,
+    workspace: SetupConnectedWorkspace,
+    station_name: String,
+}
+
+#[derive(Deserialize)]
+struct SetupSetGamePathWire {
+    #[serde(default)]
+    game_id: String,
+    #[serde(default)]
+    saved: bool,
+    #[serde(default)]
+    path_source: String,
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+struct SetupSetGamePathResult {
+    game_id: String,
+    saved: bool,
+    path_source: String,
+}
+
+#[derive(Deserialize)]
+struct SetupCompleteWire {
+    #[serde(default)]
+    completed: bool,
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+struct SetupCompleteResult {
+    completed: bool,
 }
 
 // Local staff-maintenance DTOs. These intentionally mirror the agent's
@@ -409,11 +558,8 @@ async fn api_error_from_response(
     unauthorized_code: &str,
     unauthorized_message: &str,
 ) -> CommandError {
-    let fallback = fallback_error_for_status(
-        response.status(),
-        unauthorized_code,
-        unauthorized_message,
-    );
+    let fallback =
+        fallback_error_for_status(response.status(), unauthorized_code, unauthorized_message);
     match response.json::<ErrorEnvelope>().await {
         Ok(envelope) => {
             let code = envelope.error.code.trim();
@@ -560,10 +706,7 @@ fn validate_agent_id(value: &str, field: &str) -> Result<String, CommandError> {
         || trimmed.chars().count() > MAX_AGENT_ID_CHARS
         || trimmed.contains("..")
         || trimmed.chars().any(|character| {
-            character.is_control()
-                || character == '/'
-                || character == '\\'
-                || character == '\0'
+            character.is_control() || character == '/' || character == '\\' || character == '\0'
         });
     if invalid {
         return Err(CommandError::new(
@@ -674,7 +817,10 @@ fn normalize_staff_unlock_result(
     let staff_name = wire.staff_name.trim().to_string();
     let expires_at = wire.expires_at.trim().to_string();
     let state = wire.state.trim().to_string();
-    if authorization_id.is_empty() || staff_name.is_empty() || expires_at.is_empty() || state.is_empty()
+    if authorization_id.is_empty()
+        || staff_name.is_empty()
+        || expires_at.is_empty()
+        || state.is_empty()
     {
         return Err(invalid_staff_response_error());
     }
@@ -708,6 +854,193 @@ fn normalize_lockdown_status(wire: LockdownStatusWire) -> LockdownStatus {
         maintenance_expires_at: trim_optional(wire.maintenance_expires_at),
         kiosk_user: trim_optional(wire.kiosk_user),
     }
+}
+
+// ---------------------------------------------------------------------------
+// First-run setup validation + IPC
+// ---------------------------------------------------------------------------
+
+fn setup_invalid_request() -> CommandError {
+    CommandError::new("invalid_request", SETUP_UNAVAILABLE_MESSAGE)
+}
+
+fn setup_invalid_agent_response() -> CommandError {
+    CommandError::new(
+        "invalid_agent_response",
+        "The station agent returned an unexpected setup response.",
+    )
+}
+
+fn validate_setup_slug(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let valid = !trimmed.is_empty()
+        && trimmed.chars().count() <= MAX_SETUP_SLUG_CHARS
+        && bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if !valid {
+        return Err(setup_invalid_request());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_setup_token(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_TOKEN_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(setup_invalid_request());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_setup_game_id(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    let invalid = trimmed.is_empty()
+        || trimmed.chars().count() > MAX_AGENT_ID_CHARS
+        || trimmed.contains("..")
+        || trimmed.chars().any(|character| {
+            character.is_control() || character.is_whitespace() || character == '/'
+        })
+        || trimmed.contains('\\');
+    if invalid {
+        return Err(setup_invalid_request());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Mirrors the portable absolute-path validation performed by the agent IPC so
+/// malformed paths are rejected before crossing the IPC boundary. Error
+/// messages never echo the supplied value.
+fn validate_setup_path(raw: &str, require_file: bool) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SETUP_PATH_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(setup_invalid_request());
+    }
+    let bytes = trimmed.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc_absolute = trimmed.starts_with(r"\\") && trimmed.len() > 2;
+    let posix_absolute = trimmed.starts_with('/');
+    if !(drive_absolute || unc_absolute || posix_absolute) {
+        return Err(setup_invalid_request());
+    }
+    let components: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let prefix_only = components.is_empty()
+        || (drive_absolute && components.len() <= 1)
+        || (unc_absolute && components.len() <= 1);
+    if prefix_only {
+        return Err(setup_invalid_request());
+    }
+    if components.iter().any(|part| *part == "." || *part == "..") {
+        return Err(setup_invalid_request());
+    }
+    if require_file && (trimmed.ends_with('/') || trimmed.ends_with('\\')) {
+        return Err(setup_invalid_request());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_optional_setup_dir(raw: Option<String>) -> Result<Option<String>, CommandError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    validate_setup_path(&value, false).map(Some)
+}
+
+fn validate_optional_setup_args(raw: Option<String>) -> Result<Option<String>, CommandError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_SETUP_ARGS_LEN || trimmed.chars().any(char::is_control) {
+        return Err(setup_invalid_request());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Re-words setup IPC errors so raw agent text or paths never reach the
+/// webview. Error codes are preserved for frontend copy mapping.
+fn sanitize_setup_ipc_error(code: &str) -> CommandError {
+    let message = match code {
+        "workspace_connect_failed" => "Workspace or device token is invalid.",
+        "invalid_request" => "Check the setup details and try again.",
+        "rate_limited" => "Too many attempts. Wait a moment and try again.",
+        "api_unreachable" => "Could not reach GGDesk. Check the connection and try again.",
+        "workspace_not_connected" => "Connect your workspace before continuing setup.",
+        "workspace_unavailable" => "Could not load the workspace games. Try again.",
+        "path_not_found" => "That executable wasn't found. Check the path and try again.",
+        "invalid_path" => "GGDesk rejected that game path. Check the path and try again.",
+        "game_not_assigned" => "That game isn't assigned to this workspace anymore.",
+        "game_not_found" => "That game isn't available on this station.",
+        "setup_save_failed" => "Could not save the game path. Try again.",
+        "setup_incomplete" => "Add a game path before finishing setup.",
+        "setup_unavailable" => "Setup can't reach GGDesk on this station. Contact support.",
+        "agent_unreachable" => "The station agent isn't responding. Try again in a moment.",
+        "agent_not_ready" => "This station isn't ready for setup yet.",
+        _ => SETUP_UNAVAILABLE_MESSAGE,
+    };
+    CommandError::new(code, message)
+}
+
+async fn setup_ipc_request(method: &str, params: Value) -> Result<Value, CommandError> {
+    ipc_request(method, params)
+        .await
+        .map_err(|error| sanitize_setup_ipc_error(&error.code))
+}
+
+fn normalize_setup_workspace(wire: Option<SetupWorkspaceWire>) -> Option<SetupWorkspaceInfo> {
+    let wire = wire?;
+    let slug = trim_optional(wire.slug);
+    let name = trim_optional(wire.name);
+    if slug.is_none() && name.is_none() {
+        return None;
+    }
+    Some(SetupWorkspaceInfo { slug, name })
+}
+
+fn normalize_setup_game(wire: SetupGameWire) -> Result<SetupGameInfo, CommandError> {
+    let game_id = wire.game_id.trim().to_string();
+    let name = wire.name.trim().to_string();
+    if game_id.is_empty() || name.is_empty() {
+        return Err(setup_invalid_agent_response());
+    }
+    let path_source = if wire.path_added {
+        wire.path_source
+            .map(|value| value.trim().to_string())
+            .filter(|value| matches!(value.as_str(), "panel" | "device" | "local"))
+    } else {
+        None
+    };
+    Ok(SetupGameInfo {
+        game_id,
+        installation_id: wire.installation_id.trim().to_string(),
+        name,
+        artwork_url: trim_optional(wire.artwork_url),
+        description: trim_optional(wire.description),
+        enabled: wire.enabled,
+        path_added: wire.path_added,
+        path_source,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -758,7 +1091,10 @@ async fn login_customer(
         .await);
     }
 
-    let payload: LoginResponse = response.json().await.map_err(|_| invalid_response_error())?;
+    let payload: LoginResponse = response
+        .json()
+        .await
+        .map_err(|_| invalid_response_error())?;
     let access_token = payload.access_token.trim();
     if !is_valid_access_token(access_token) {
         return Err(invalid_response_error());
@@ -814,8 +1150,10 @@ async fn refresh_customer(state: State<'_, AppState>) -> Result<CustomerEnvelope
         .await);
     }
 
-    let payload: CustomerEnvelopeWire =
-        response.json().await.map_err(|_| invalid_response_error())?;
+    let payload: CustomerEnvelopeWire = response
+        .json()
+        .await
+        .map_err(|_| invalid_response_error())?;
     let customer = normalize_customer(payload.customer)?;
     Ok(CustomerEnvelope { customer })
 }
@@ -830,6 +1168,7 @@ async fn get_agent_status() -> Result<AgentStatus, CommandError> {
         )
     })?;
     let station_name = status.pc_name.trim();
+    let workspace_name = status.workspace_name.trim();
     Ok(AgentStatus {
         station_name: if station_name.is_empty() {
             "GGDesk Station".to_string()
@@ -837,6 +1176,13 @@ async fn get_agent_status() -> Result<AgentStatus, CommandError> {
             station_name.to_string()
         },
         status: normalize_pc_status(status.pc_status.as_deref()),
+        workspace_name: if workspace_name.is_empty() {
+            "GGDesk Station".to_string()
+        } else {
+            workspace_name.to_string()
+        },
+        needs_setup: status.needs_setup,
+        setup_completed: status.setup_completed,
     })
 }
 
@@ -870,10 +1216,7 @@ async fn list_games() -> Result<AgentGames, CommandError> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn launch_game(
-    game_id: String,
-    installation_id: String,
-) -> Result<Value, CommandError> {
+async fn launch_game(game_id: String, installation_id: String) -> Result<Value, CommandError> {
     let game_id = validate_agent_id(&game_id, "Game ID")?;
     let installation_id = validate_agent_id(&installation_id, "Installation ID")?;
     ipc_request(
@@ -927,6 +1270,134 @@ async fn get_lockdown_status() -> Result<LockdownStatus, CommandError> {
     Ok(normalize_lockdown_status(wire))
 }
 
+#[tauri::command]
+async fn get_setup_state() -> Result<SetupState, CommandError> {
+    let result = setup_ipc_request("get_setup_state", json!({})).await?;
+    let wire: SetupStateWire =
+        serde_json::from_value(result).map_err(|_| setup_invalid_agent_response())?;
+    let games = wire
+        .games
+        .into_iter()
+        .map(normalize_setup_game)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(SetupState {
+        needs_setup: wire.needs_setup,
+        workspace: normalize_setup_workspace(wire.workspace),
+        games,
+    })
+}
+
+#[tauri::command]
+async fn get_setup_games() -> Result<SetupGames, CommandError> {
+    let result = setup_ipc_request("get_setup_games", json!({})).await?;
+    let wire: SetupGamesWire =
+        serde_json::from_value(result).map_err(|_| setup_invalid_agent_response())?;
+    let games = wire
+        .games
+        .into_iter()
+        .map(normalize_setup_game)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(SetupGames { games })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn setup_connect_workspace(
+    workspace_slug: String,
+    device_token: String,
+) -> Result<SetupConnectResult, CommandError> {
+    let slug = validate_setup_slug(&workspace_slug)?;
+    let token = validate_setup_token(&device_token)?;
+    drop(device_token);
+    let params = json!({
+        "workspace_slug": slug,
+        "device_token": token,
+    });
+    drop(token);
+    let result = setup_ipc_request("setup_connect_workspace", params).await?;
+    let wire: SetupConnectWire =
+        serde_json::from_value(result).map_err(|_| setup_invalid_agent_response())?;
+    let name = wire.workspace.name.trim().to_string();
+    let slug = wire.workspace.slug.trim().to_string();
+    if !wire.connected || name.is_empty() || slug.is_empty() {
+        return Err(setup_invalid_agent_response());
+    }
+    let station_name = wire.station_name.trim();
+    Ok(SetupConnectResult {
+        connected: true,
+        workspace: SetupConnectedWorkspace { name, slug },
+        station_name: if station_name.is_empty() {
+            "GGDesk Station".to_string()
+        } else {
+            station_name.to_string()
+        },
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn setup_set_game_path(
+    game_id: String,
+    exe_path: String,
+    working_dir: Option<String>,
+    launch_args: Option<String>,
+) -> Result<SetupSetGamePathResult, CommandError> {
+    let game_id = validate_setup_game_id(&game_id)?;
+    let exe_path = validate_setup_path(&exe_path, true)?;
+    let working_dir = validate_optional_setup_dir(working_dir)?;
+    let launch_args = validate_optional_setup_args(launch_args)?;
+    let mut params = json!({
+        "game_id": game_id,
+        "exe_path": exe_path,
+    });
+    if let Some(dir) = working_dir {
+        params["working_dir"] = json!(dir);
+    }
+    if let Some(args) = launch_args {
+        params["launch_args"] = json!(args);
+    }
+    let result = setup_ipc_request("setup_set_game_path", params).await?;
+    let wire: SetupSetGamePathWire =
+        serde_json::from_value(result).map_err(|_| setup_invalid_agent_response())?;
+    let returned_id = wire.game_id.trim().to_string();
+    if !wire.saved || returned_id != game_id {
+        return Err(setup_invalid_agent_response());
+    }
+    let path_source = wire.path_source.trim().to_string();
+    if !matches!(path_source.as_str(), "panel" | "local") {
+        return Err(setup_invalid_agent_response());
+    }
+    Ok(SetupSetGamePathResult {
+        game_id: returned_id,
+        saved: true,
+        path_source,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn setup_complete(
+    game_ids: Option<Vec<String>>,
+) -> Result<SetupCompleteResult, CommandError> {
+    let params = match game_ids {
+        Some(ids) => {
+            if ids.len() > MAX_SETUP_GAME_IDS {
+                return Err(setup_invalid_request());
+            }
+            let mut validated = Vec::with_capacity(ids.len());
+            for id in ids {
+                validated.push(validate_setup_game_id(&id)?);
+            }
+            json!({ "game_ids": validated })
+        }
+        None => json!({}),
+    };
+    let result = setup_ipc_request("setup_complete", params).await?;
+    let wire: SetupCompleteWire =
+        serde_json::from_value(result).map_err(|_| setup_invalid_agent_response())?;
+    if !wire.completed {
+        return Err(setup_invalid_agent_response());
+    }
+    Ok(SetupCompleteResult { completed: true })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -953,7 +1424,12 @@ pub fn run() {
             launch_game,
             staff_unlock,
             staff_lock,
-            get_lockdown_status
+            get_lockdown_status,
+            get_setup_state,
+            get_setup_games,
+            setup_connect_workspace,
+            setup_set_game_path,
+            setup_complete
         ])
         .run(tauri::generate_context!())
         .expect("error while running GGDesk Kiosk");
@@ -1045,7 +1521,10 @@ mod tests {
         assert_eq!(credentials.message, "Email or password is incorrect.");
 
         let forbidden = sanitize_staff_ipc_error("forbidden");
-        assert_eq!(forbidden.message, "This staff account can't unlock this station.");
+        assert_eq!(
+            forbidden.message,
+            "This staff account can't unlock this station."
+        );
 
         for code in [
             "agent_unreachable",
@@ -1094,7 +1573,10 @@ mod tests {
     fn staff_lock_result_requires_a_state() {
         let valid: StaffLockResultWire =
             serde_json::from_value(json!({ "state": "relocking" })).unwrap();
-        assert_eq!(normalize_staff_lock_result(valid).unwrap().state, "relocking");
+        assert_eq!(
+            normalize_staff_lock_result(valid).unwrap().state,
+            "relocking"
+        );
 
         let blank: StaffLockResultWire = serde_json::from_value(json!({ "state": "" })).unwrap();
         assert_eq!(
@@ -1149,5 +1631,192 @@ mod tests {
         let status = normalize_lockdown_status(wire);
         assert_eq!(status.maintenance_expires_at, None);
         assert_eq!(status.kiosk_user, None);
+    }
+
+    #[test]
+    fn setup_validators_accept_expected_forms_and_never_echo_inputs() {
+        assert_eq!(
+            validate_setup_slug("  neon-arcade ").unwrap(),
+            "neon-arcade"
+        );
+        for bad in [
+            "",
+            " ",
+            "neon arcade",
+            "-neon",
+            "neon/arcade",
+            "neon\narcade",
+        ] {
+            let err = validate_setup_slug(bad).unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+            if !bad.trim().is_empty() {
+                assert!(!err.message.contains(bad));
+            }
+        }
+        assert_eq!(
+            validate_setup_token("  ggdev_secret_token  ").unwrap(),
+            "ggdev_secret_token"
+        );
+        for bad in ["", "   ", "bad\ntoken"] {
+            let err = validate_setup_token(bad).unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+            assert!(!err.message.contains("bad"));
+        }
+        assert_eq!(
+            validate_setup_path("C:\\Games\\Valorant\\valorant.exe", true).unwrap(),
+            "C:\\Games\\Valorant\\valorant.exe"
+        );
+        assert!(validate_setup_path("/opt/games/valorant", true).is_ok());
+        assert!(validate_setup_path("\\\\server\\share\\games\\game.exe", true).is_ok());
+        for bad in [
+            "",
+            "relative.exe",
+            "C:relative.exe",
+            "C:\\",
+            "/",
+            "C:\\Games\\..\\escape.exe",
+            "/opt/games/game.exe/",
+            "/opt/games/bad\u{0007}.exe",
+        ] {
+            let err = validate_setup_path(bad, true).unwrap_err();
+            assert_eq!(err.code, "invalid_request", "path {bad:?}");
+            if !bad.trim().is_empty() {
+                assert!(!err.message.contains(bad));
+            }
+        }
+        assert!(validate_setup_path(&format!("/{}", "a".repeat(600)), true).is_err());
+        assert_eq!(
+            validate_setup_game_id(" default-valorant ").unwrap(),
+            "default-valorant"
+        );
+        for bad in ["", "bad id", "../escape", "a/b", "a\\b"] {
+            assert_eq!(
+                validate_setup_game_id(bad).unwrap_err().code,
+                "invalid_request"
+            );
+        }
+        assert_eq!(validate_optional_setup_dir(None).unwrap(), None);
+        assert_eq!(
+            validate_optional_setup_dir(Some("  ".into())).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_optional_setup_dir(Some(" D:\\Games ".into())).unwrap(),
+            Some("D:\\Games".into())
+        );
+        assert_eq!(
+            validate_optional_setup_args(Some(" -fullscreen ".into())).unwrap(),
+            Some("-fullscreen".into())
+        );
+        assert_eq!(validate_optional_setup_args(None).unwrap(), None);
+        assert!(validate_optional_setup_args(Some("a\nb".into())).is_err());
+        assert!(validate_optional_setup_args(Some("a".repeat(MAX_SETUP_ARGS_LEN + 1))).is_err());
+    }
+
+    #[test]
+    fn setup_ipc_errors_are_rewritten_and_keep_codes() {
+        let invalid = sanitize_setup_ipc_error("workspace_connect_failed");
+        assert_eq!(invalid.code, "workspace_connect_failed");
+        assert_eq!(invalid.message, "Workspace or device token is invalid.");
+        let raw = sanitize_setup_ipc_error("some_raw_agent_code");
+        assert_eq!(raw.code, "some_raw_agent_code");
+        assert_eq!(raw.message, SETUP_UNAVAILABLE_MESSAGE);
+        for (code, expected) in [
+            (
+                "path_not_found",
+                "That executable wasn't found. Check the path and try again.",
+            ),
+            (
+                "setup_incomplete",
+                "Add a game path before finishing setup.",
+            ),
+            (
+                "api_unreachable",
+                "Could not reach GGDesk. Check the connection and try again.",
+            ),
+        ] {
+            let err = sanitize_setup_ipc_error(code);
+            assert_eq!(err.message, expected);
+        }
+    }
+
+    #[test]
+    fn setup_response_normalization_is_kiosk_safe() {
+        let wire: SetupGameWire = serde_json::from_value(json!({
+            "game_id": " 44444444-4444-4444-8444-000000000101 ",
+            "installation_id": " inst-1 ",
+            "name": " Valorant ",
+            "artwork_url": " https://cdn.example/v.png ",
+            "description": " Tactical ",
+            "enabled": true,
+            "path_added": true,
+            "path_source": "panel",
+            "exe_path": "C:\\Secret\\valorant.exe"
+        }))
+        .unwrap();
+        let normalized = normalize_setup_game(wire).unwrap();
+        assert_eq!(normalized.game_id, "44444444-4444-4444-8444-000000000101");
+        assert_eq!(normalized.name, "Valorant");
+        assert_eq!(normalized.path_source.as_deref(), Some("panel"));
+        assert!(normalized.path_added);
+        let json = serde_json::to_string(&normalized).unwrap();
+        assert!(!json.contains("Secret"));
+        assert!(!json.contains("valorant.exe"));
+
+        // Unknown path sources are dropped even when path_added is true.
+        let wire: SetupGameWire = serde_json::from_value(json!({
+            "game_id": "default-valorant",
+            "installation_id": "inst-default-valorant",
+            "name": "Valorant",
+            "enabled": true,
+            "path_added": true,
+            "path_source": "C:\\Secret\\very-long-source"
+        }))
+        .unwrap();
+        let normalized = normalize_setup_game(wire).unwrap();
+        assert_eq!(normalized.path_source, None);
+
+        // Path metadata is always omitted when no path is added.
+        let wire: SetupGameWire = serde_json::from_value(json!({
+            "game_id": "default-cs2",
+            "installation_id": "inst-default-cs2",
+            "name": "Counter-Strike 2",
+            "enabled": true,
+            "path_added": false,
+            "path_source": "panel"
+        }))
+        .unwrap();
+        assert_eq!(normalize_setup_game(wire).unwrap().path_source, None);
+
+        // Blank identifiers are rejected as invalid agent responses.
+        for value in [
+            json!({"game_id": " ", "name": "Val", "enabled": true}),
+            json!({"game_id": "default-valorant", "name": " ", "enabled": true}),
+        ] {
+            let wire: SetupGameWire = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                normalize_setup_game(wire).unwrap_err().code,
+                "invalid_agent_response"
+            );
+        }
+
+        assert_eq!(
+            normalize_setup_workspace(Some(SetupWorkspaceWire {
+                slug: Some(" neon-arcade ".into()),
+                name: Some(" ".into())
+            })),
+            Some(SetupWorkspaceInfo {
+                slug: Some("neon-arcade".into()),
+                name: None
+            })
+        );
+        assert_eq!(
+            normalize_setup_workspace(Some(SetupWorkspaceWire {
+                slug: None,
+                name: None
+            })),
+            None
+        );
+        assert_eq!(normalize_setup_workspace(None), None);
     }
 }
