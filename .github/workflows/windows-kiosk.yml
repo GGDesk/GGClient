@@ -70,7 +70,7 @@ jobs:
         with:
           projectPath: apps/ggclient-kiosk
           tauriScript: tauri
-          args: --bundles nsis
+          args: --config src-tauri/tauri.windows.conf.json --bundles nsis
           includeUpdaterJson: false
 
       - name: Generate checksums and verify raw executables
