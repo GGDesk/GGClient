@@ -299,6 +299,9 @@ async fn send_admin_request(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    // Windows always uses the fixed admin pipe name; only Unix reads config.
+    #[cfg(windows)]
+    let _ = config;
     #[cfg(unix)]
     let response = {
         let path = config.state_dir().join(DEV_ADMIN_SOCKET_FILENAME);
