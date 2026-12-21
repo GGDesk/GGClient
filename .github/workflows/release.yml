@@ -18,6 +18,9 @@ jobs:
   release:
     name: Build and publish GGClient Agent release
     runs-on: windows-latest
+    env:
+      # Statically link the MSVC C runtime so shipped binaries need no VC++ redistributable.
+      RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - name: Check out release tag
         uses: actions/checkout@v4

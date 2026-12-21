@@ -12,6 +12,10 @@ jobs:
   windows-kiosk:
     name: Build GGDesk Kiosk NSIS installer
     runs-on: windows-latest
+    env:
+      # Statically link the MSVC C runtime so the shipped kiosk binary needs no VC++ redistributable.
+      # Job-level env is inherited by tauri-action and the cargo build it runs.
+      RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
