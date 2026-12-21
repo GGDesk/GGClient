@@ -1,6 +1,6 @@
 # GGClient Local State — SQLite schema, recovery and offline design
 
-Store: `rusqlite` (bundled SQLite), WAL journal mode, `foreign_keys = ON`, `busy_timeout = 5000`. File: `%ProgramData%\GGClient\agent.db` (dev override via config/env for tests). Migrations: `PRAGMA user_version` 0 → N applied in one transaction at startup; each migration is a Rust function in `ggclient-agent-storage`. Current schema version is **3**. No plaintext secrets (device token, kiosk or staff passwords) ever in this database.
+Store: `rusqlite` (bundled SQLite), WAL journal mode, `foreign_keys = ON`, `busy_timeout = 5000`. File: `%ProgramData%\GGClient\agent.db` (dev override via config/env for tests). Migrations: `PRAGMA user_version` 0 → N applied in one transaction at startup; each migration is a Rust function in `ggclient-agent-storage`. Current schema version is **3**. No plaintext secrets (device token, kiosk or staff passwords) ever in this database. The Windows installer installs `agent.toml.example` to `%ProgramFiles%\GGClient` and seeds `%ProgramData%\GGClient\agent.toml` on first install only; existing config is never overwritten and ProgramData is preserved across upgrades/uninstall.
 
 ## Schema (v3)
 
@@ -119,7 +119,7 @@ Startup order: acquire single-instance mutex → open DB (WAL recovery automatic
 | Power loss / kill mid-write | SQLite WAL replays or rolls back the partial transaction; counters re-derive from server on next sync |
 | DB file corrupt/unreadable | Move file to `agent.db.broken-<timestamp>`, start fresh, re-provision from stored DPAPI token (token file is separate: `device-token.dpapi` beside the DB), full re-sync from `/device/me`. Never guess state |
 | Token file missing/corrupt, DB fine | State `needs_provisioning`; heartbeat loop idles; keep snapshot; technician re-provisions |
-| Legacy v0.3.0 user-scoped `device-token.dpapi` after upgrade | LocalSystem service cannot decrypt it (`DPAPI CryptUnprotectData failed`, state stays `needs_provisioning`); re-run `provision` as elevated administrator with the same raw device token to overwrite the token file and provisioning row with machine-scoped ciphertext. If the service runs under the same Windows account that provisioned, the legacy user-scoped blob still decrypts. No schema migration |
+| Legacy v0.3.0 user-scoped `device-token.dpapi` after upgrade | LocalSystem service cannot decrypt it (`DPAPI CryptUnprotectData failed`, state stays `needs_provisioning`); stop `GGClientAgent`, re-run `provision` as elevated administrator with the same raw device token, and restart the service to overwrite the token file and provisioning row with machine-scoped ciphertext (or re-run the kiosk first-run setup wizard while the service runs). If the service runs under the same Windows account that provisioned, the legacy user-scoped blob still decrypts. No schema migration |
 | 401 from API (revoked token) | `credential_invalid`: stop retrying hot, backoff to 5 min, error log + journal, UI status via IPC `ping`. Snapshot and assignments retained for diagnosis |
 | Clock changed/skewed | Server `received_at` anchors are authoritative; elapsed-time math uses (server_anchor, monotonic elapsed) pairs, never wall-clock differences alone |
 | Two agents started | Second instance exits immediately (mutex); journal the failed start |

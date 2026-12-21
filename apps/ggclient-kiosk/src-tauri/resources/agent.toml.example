@@ -1,0 +1,25 @@
+# GGClient Agent configuration template (installed by the GGDesk Kiosk installer)
+#
+# On first install the installer copies this file to:
+#   %ProgramData%\GGClient\agent.toml
+# and appends kiosk_exe plus the installing user's kiosk_sid so the kiosk can
+# reach the local agent pipe during first-run setup. Existing configuration is
+# never overwritten by installers or upgrades; edit the ProgramData copy instead.
+# After editing, restart the GGClientAgent service.
+
+api_base_url = "https://ggapi.sparklee.space/api/v1"
+# state_dir = 'C:\ProgramData\GGClient'       # default on Windows
+heartbeat_interval_s = 30
+sync_interval_s = 30
+min_backoff_s = 1
+max_backoff_s = 60
+credential_invalid_backoff_s = 300
+jitter_fraction = 0.2
+log_max_files = 7
+auto_update = true                             # default true
+update_interval_s = 86400                      # default 24 h; clamped to >= 3600
+# update_url = "https://updates.example.com/ggclient/manifest.json"
+# update_repo = "GGDesk/GGClient"
+# pipe_name = '\\.\pipe\ggclient-agent'
+# kiosk_sid = 'S-1-5-21-...'                   # SID allowed to use the kiosk pipe
+# kiosk_exe = 'C:\Program Files\GGDesk Kiosk\ggclient-kiosk.exe'

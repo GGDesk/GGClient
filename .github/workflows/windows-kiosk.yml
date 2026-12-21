@@ -10,11 +10,12 @@ permissions:
 
 jobs:
   windows-kiosk:
-    name: Build GGDesk Kiosk NSIS installer
+    name: Build GGDesk Kiosk + Agent NSIS installer
     runs-on: windows-latest
     env:
-      # Statically link the MSVC C runtime so the shipped kiosk binary needs no VC++ redistributable.
-      # Job-level env is inherited by tauri-action and the cargo build it runs.
+      # Statically link the MSVC C runtime so the shipped agent and kiosk
+      # binaries need no VC++ redistributable on clean Windows.
+      # Job-level env is inherited by cargo builds and tauri-action.
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - name: Check out repository
@@ -38,7 +39,12 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/ggclient-kiosk/src-tauri -> target
+          workspaces: |
+            . -> target
+            apps/ggclient-kiosk/src-tauri -> target
+
+      - name: Build agent release (static CRT)
+        run: cargo build --release -p ggclient-agent
 
       - name: Install kiosk frontend dependencies
         working-directory: apps/ggclient-kiosk
@@ -46,6 +52,18 @@ jobs:
 
       - name: Install Tauri CLI (prebuilt binary, no source compile)
         run: npm install --global @tauri-apps/cli@^2
+
+      - name: Stage agent binary for installer bundle
+        shell: pwsh
+        run: |
+          $agentExe = "target\release\ggclient-agent.exe"
+          if (-not (Test-Path -Path $agentExe -PathType Leaf)) {
+            throw "Expected agent executable at $agentExe"
+          }
+          $resourceDir = "apps\ggclient-kiosk\src-tauri\resources"
+          New-Item -ItemType Directory -Force -Path $resourceDir | Out-Null
+          Copy-Item -Path $agentExe -Destination (Join-Path $resourceDir "ggclient-agent.exe") -Force
+          Get-Item (Join-Path $resourceDir "ggclient-agent.exe") | Select-Object Name, Length
 
       - name: Build kiosk and NSIS installer
         uses: tauri-apps/tauri-action@v0
@@ -55,27 +73,39 @@ jobs:
           args: --bundles nsis
           includeUpdaterJson: false
 
-      - name: Generate installer SHA-256 checksum and verify raw executable
+      - name: Generate checksums and verify raw executables
         shell: pwsh
-        working-directory: apps/ggclient-kiosk
         run: |
-          $releaseDir = "src-tauri\target\release"
+          $releaseDir = "apps\ggclient-kiosk\src-tauri\target\release"
           $nsisDir = Join-Path $releaseDir "bundle\nsis"
           $installers = @(Get-ChildItem -Path $nsisDir -Filter "*.exe" -File)
           if ($installers.Count -ne 1) {
             throw "Expected exactly one NSIS installer in $nsisDir, found $($installers.Count)"
           }
           $installer = $installers[0]
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $installer.FullName).Hash.ToLowerInvariant()
-          $checksumPath = Join-Path $nsisDir "$($installer.Name).sha256"
-          "$hash  $($installer.Name)" | Set-Content -Encoding ascii -Path $checksumPath
-          Get-Content $checksumPath
+          $installerHash = (Get-FileHash -Algorithm SHA256 -Path $installer.FullName).Hash.ToLowerInvariant()
+          $installerChecksum = Join-Path $nsisDir "$($installer.Name).sha256"
+          "$installerHash  $($installer.Name)" | Set-Content -Encoding ascii -Path $installerChecksum
+          Get-Content $installerChecksum
 
           $kioskExe = Join-Path $releaseDir "ggclient-kiosk.exe"
           if (-not (Test-Path -Path $kioskExe -PathType Leaf)) {
             throw "Expected raw kiosk executable at $kioskExe"
           }
-          Get-Item $kioskExe | Select-Object Name, Length
+          $kioskHash = (Get-FileHash -Algorithm SHA256 -Path $kioskExe).Hash.ToLowerInvariant()
+          "$kioskHash  ggclient-kiosk.exe" | Set-Content -Encoding ascii -Path (Join-Path $releaseDir "ggclient-kiosk.exe.sha256")
+
+          $agentExe = "target\release\ggclient-agent.exe"
+          if (-not (Test-Path -Path $agentExe -PathType Leaf)) {
+            throw "Expected raw agent executable at $agentExe"
+          }
+          $agentHash = (Get-FileHash -Algorithm SHA256 -Path $agentExe).Hash.ToLowerInvariant()
+          $stagedAgent = "apps\ggclient-kiosk\src-tauri\resources\ggclient-agent.exe"
+          if ((Get-FileHash -Algorithm SHA256 -Path $stagedAgent).Hash.ToLowerInvariant() -ne $agentHash) {
+            throw "Staged installer agent binary does not match the built agent executable"
+          }
+          "$agentHash  ggclient-agent.exe" | Set-Content -Encoding ascii -Path "target\release\ggclient-agent.exe.sha256"
+          Get-Item $kioskExe, $agentExe | Select-Object Name, Length
 
       - name: Upload kiosk Windows artifacts
         uses: actions/upload-artifact@v4
@@ -85,4 +115,7 @@ jobs:
             apps/ggclient-kiosk/src-tauri/target/release/bundle/nsis/*.exe
             apps/ggclient-kiosk/src-tauri/target/release/bundle/nsis/*.exe.sha256
             apps/ggclient-kiosk/src-tauri/target/release/ggclient-kiosk.exe
+            apps/ggclient-kiosk/src-tauri/target/release/ggclient-kiosk.exe.sha256
+            target/release/ggclient-agent.exe
+            target/release/ggclient-agent.exe.sha256
           if-no-files-found: error

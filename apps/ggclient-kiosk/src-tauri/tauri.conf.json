@@ -19,11 +19,11 @@
         "minWidth": 960,
         "minHeight": 600,
         "center": true,
-        "fullscreen": true,
-        "decorations": false,
-        "resizable": false,
-        "skipTaskbar": true,
-        "alwaysOnTop": true
+        "fullscreen": false,
+        "decorations": true,
+        "resizable": true,
+        "skipTaskbar": false,
+        "alwaysOnTop": false
       }
     ],
     "security": {

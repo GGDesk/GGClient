@@ -15,9 +15,9 @@ customer-facing kiosk app lives in `apps/ggclient-kiosk/` (its own Tauri 2 +
 React/TypeScript workspace, not a member of the root workspace) and now includes
 the first-run setup wizard, café branding from the agent workspace cache,
 simplified customer sign-in and a library filtered to games with configured
-paths. Host-side game
-monitoring/stop, the Tauri updater, offline enforcement, code signing and
-installers remain later phases.
+paths. The Windows NSIS installer bundles both the kiosk and the agent service.
+Host-side game monitoring/stop, the Tauri updater, kiosk in-app auto-update,
+offline enforcement and code signing remain later phases.
 
 > **Verification status:** portable logic (API client, IPC, storage migration,
 > maintenance state machine, XML/PowerShell builders, validation) is tested on
@@ -31,7 +31,7 @@ installers remain later phases.
 GGClient/
 ├── Cargo.toml / Cargo.lock        workspace (Rust stable, edition 2021, version 0.2.0)
 ├── apps/ggclient-agent/           binary: service/console host, provision, status, lockdown CLI, update-check, install
-├── apps/ggclient-kiosk/           Tauri 2 + React/TS customer kiosk app (own workspace; see its README)
+├── apps/ggclient-kiosk/           Tauri 2 + React/TS customer kiosk app + Windows NSIS installer hooks (own workspace; see its README)
 ├── crates/
 │   ├── ggclient-api/              typed /api/v1/device client (reqwest + rustls)
 │   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, kiosk/admin IPC handlers, first-run setup + default game templates, update loop, lockdown/maintenance state machine
@@ -41,6 +41,7 @@ GGClient/
 │   └── ggclient-platform-windows/ DPAPI, state-dir ACL hardening, SCM service host + recovery, Windows restart helper, global mutex, hardware info, portable lockdown builders + Windows lockdown controller (Shell Launcher, WEKF, Net/LSA/WTS/shutdown)
 ├── .github/workflows/windows.yml  existing Windows CI (fmt, clippy, test, release build; unchanged)
 ├── .github/workflows/release.yml  tagged/manual Windows release build + SHA-256 asset + GitHub release
+├── .github/workflows/windows-kiosk.yml  Windows kiosk + agent NSIS installer build (raw binaries + checksums)
 └── docs/                          architecture, IPC contract, local state, API audit (binding specs)
 ```
 
@@ -117,7 +118,7 @@ update_interval_s = 86400                    # default 24 h; clamped to >= 3600 
 # update_repo = "GGDesk/GGClient"            # GitHub owner/repo override (default shown)
 # pipe_name = '\\.\pipe\ggclient-agent'      # Windows named pipe (default shown)
 # kiosk_sid = 'S-1-5-21-...'                 # optional SID granted access to the pipe
-# kiosk_exe = 'C:\Program Files\GGClient\ggclient-kiosk.exe' # optional expected pipe client
+# kiosk_exe = 'C:\Program Files\GGDesk Kiosk\ggclient-kiosk.exe' # optional expected pipe client
 ```
 
 Validation ranges: heartbeat/sync 1–3600 s, backoff 1–3600 s with
@@ -159,7 +160,7 @@ token is absent from captured JSON logs and that `github_token` in
 | `ggclient-agent update-check` | Check the configured update source (custom manifest or GitHub Releases latest stable), download + SHA-256 verify + stage a newer executable if available, and print exactly one JSON object. Never swaps/applies or restarts; there is no `--apply` flag. Exit code is `0` even when an update is available or a runtime/check error is recorded in `error`; nonzero only for hard configuration/startup errors. |
 | `ggclient-agent run` (alias `console`) | Run the agent in the foreground (Ctrl-C to stop). On Linux this is the development mode (Unix socket + `dev-secret-file` protector). |
 | `ggclient-agent service` | Windows Service entry point (SCM dispatcher). On Linux returns an explicit unsupported error. |
-| `ggclient-agent install` (alias `--install`) | Register the `GGClientAgent` Windows service (elevated). |
+| `ggclient-agent install` (alias `--install`) | Register the `GGClientAgent` Windows service (elevated); re-running updates an existing registration for upgrades. |
 | `ggclient-agent uninstall` (alias `--uninstall`) | Stop and delete the `GGClientAgent` Windows service (elevated). |
 | `ggclient-agent help` / `--help` / `-h` | Usage. |
 | `ggclient-agent version` / `--version` / `-V` | Version. |
@@ -175,8 +176,12 @@ Example (PowerShell, Windows):
 
 ```powershell
 # Stop the service before re-provisioning if it is already installed/running.
+# The all-in-one installer starts GGClientAgent automatically.
+Stop-Service GGClientAgent -ErrorAction SilentlyContinue
 Get-Content .\device-token.txt -Raw | .\ggclient-agent.exe provision
 Remove-Item .\device-token.txt
+Start-Service GGClientAgent
+# Alternatively, use the kiosk first-run setup wizard while the service runs.
 ```
 
 Example (Linux development):
@@ -197,16 +202,20 @@ printf '%s\n' "$GGDESK_DEVICE_TOKEN" | ./target/debug/ggclient-agent provision
 Start-Service GGClientAgent
 .\ggclient-agent.exe status
 
-# Upgrade/re-provision: stop service, replace binary, provision, start again
+# Upgrade/re-provision: stop service, replace/provision as needed, then start.
+# Re-running `install` updates the existing service registration in place.
 Stop-Service GGClientAgent
-.\ggclient-agent.exe uninstall
 .\ggclient-agent.exe install
 Start-Service GGClientAgent
 ```
 
+The Windows NSIS installer performs this registration and start automatically
+(see [Windows all-in-one installer](#windows-all-in-one-installer)).
+
 Service registration uses `sc.exe` with `GGClientAgent` (`GGClient Agent`
-display name) and `start= auto` (`"<exe path>" service` as binPath). Install
-also registers SCM recovery with
+display name) and `start= auto` (`"<exe path>" service` as binPath). On an
+existing service `install` stops it (best effort) and runs `sc.exe config` with
+the same values instead of failing. Install also registers SCM recovery with
 `sc.exe failure GGClientAgent reset= 86400 actions= restart/5000/restart/10000/restart/30000`
 and `failureflag 1`, so the kiosk guard restarts after a crash. Service mode
 relies on `%ProgramData%\GGClient\agent.toml` or `GGDESK_CONFIG`/environment
@@ -389,25 +398,75 @@ nonzero, Windows `service` mode refuses to start, and in contrast
 `CRYPTPROTECT_LOCAL_MACHINE`, so they are tied to the Windows account that ran
 `provision` and the LocalSystem service cannot decrypt them (observed on a
 clean Windows 11 Enterprise VM as `CryptUnprotectData failed: The system
-cannot find the path specified. (0x80070003)`). After replacing the executable,
-re-run `ggclient-agent.exe provision` once from an elevated administrator
-prompt with the same raw device token on stdin, before starting the service:
+cannot find the path specified. (0x80070003)`). After installing the updated executable, stop the
+`GGClientAgent` service (the all-in-one installer starts it), re-run
+`ggclient-agent.exe provision` once from an elevated administrator prompt with
+the same raw device token on stdin, and start the service again:
 that overwrites both `device-token.dpapi` and the `provisioning` row's
 `token_ciphertext` with machine-scoped ciphertext. No SQLite schema migration
-is required and the device does not need a new API credential. A legacy
-user-scoped blob remains decryptable only by the Windows account that created
-it (for example if the service is configured under that account), not by
-LocalSystem.
+is required and the device does not need a new API credential. Alternatively,
+the kiosk first-run setup wizard re-runs the same provisioning flow while the
+LocalSystem service is running. A legacy user-scoped blob remains decryptable
+only by the Windows account that created it (for example if the service is
+configured under that account), not by LocalSystem.
+
+## Windows all-in-one installer
+
+`.github/workflows/windows-kiosk.yml` builds the agent release first with the
+static MSVC CRT (`RUSTFLAGS="-C target-feature=+crt-static"`), stages
+`ggclient-agent.exe` into `apps/ggclient-kiosk/src-tauri/resources/`, and builds
+the Tauri NSIS installer with `tauri.windows.conf.json`. The workflow uploads
+the installer and its SHA-256, plus raw `ggclient-kiosk.exe` and
+`ggclient-agent.exe` with checksums. A local Tauri build requires staging the
+agent binary into that resources path first; the binary is gitignored.
+
+The NSIS installer runs elevated (`installMode: perMachine`, default kiosk
+directory `%ProgramFiles%\GGDesk Kiosk`) and uses
+`src-tauri/windows/installer-hooks.nsh`:
+
+- Installs `ggclient-kiosk.exe` and its resources, and copies
+  `ggclient-agent.exe` plus `agent.toml.example` into
+  `%ProgramFiles%\GGClient`.
+- On first install only, seeds `%ProgramData%\GGClient\agent.toml` from the
+  template (default `api_base_url = "https://ggapi.sparklee.space/api/v1"`),
+  then appends `kiosk_exe` for the installed kiosk path and `kiosk_sid` for the
+  installing user so first-run setup works from an unelevated kiosk. Existing
+  administrator config is never overwritten; `lockdown apply` later records the
+  dedicated kiosk account SID/path in state, which overrides these config
+  values. When the installer is run as SYSTEM (for example by an MDM/silent
+  machine job), the seeded `kiosk_sid` is SYSTEM's SID rather than the
+  interactive user's; for unattended deployments set `kiosk_sid` (and
+  `kiosk_exe`) to the station's kiosk account in
+  `%ProgramData%\GGClient\agent.toml`, or run `lockdown apply` first.
+- Registers (idempotently updating on upgrade) and starts the `GGClientAgent`
+  LocalSystem service. Upgrades stop the running service and kiosk before
+  replacing binaries; service registration/start failures are logged, shown to
+  interactive installers, and set installer exit code 2.
+- Uninstall stops/removes the kiosk and `GGClientAgent` service, and removes
+  the `%ProgramFiles%\GGClient` agent binary/template, while preserving
+  `%ProgramData%\GGClient` state and `agent.toml`.
+
+The installer does not provision a device. Provision through the kiosk
+first-run setup wizard or with the CLI while the service is stopped, then apply
+lockdown (see below). Installer execution, window transition and service
+startup still need verification on a real Windows host; Linux checks only
+cover the Rust/Tauri code and workflow/YAML.
 
 ## First-run setup, café branding and filtered game library
 
 The station can be set up from the kiosk itself; the `ggclient-agent provision`
 CLI remains supported and writes the same provisioning + workspace cache.
 
-1. **Startup routing.** The kiosk calls `get_setup_state` on launch. When
-   `needs_setup` is true it shows the two-step `SetupWizard`; otherwise it
-   shows customer sign-in. Once `setup_complete` succeeds, setup is permanently
-   marked complete (idempotent on re-run) and the kiosk transitions to login.
+1. **Startup routing and window mode.** The kiosk calls `get_setup_state` on
+   launch. When `needs_setup` is true it shows the two-step `SetupWizard`;
+   otherwise it shows customer sign-in. The window starts windowed with normal
+   decorations/taskbar (closable during setup). Only after provisioning and
+   setup completion does the shell switch the main window to borderless
+   fullscreen, always-on-top, non-resizable, skip-taskbar locked presentation;
+   that transition is monotonic and also polled in the background in case the
+   agent becomes ready after launch. The `CloseRequested` guard applies only in
+   kiosk mode. Once `setup_complete` succeeds, setup is permanently marked
+   complete (idempotent on re-run) and the kiosk transitions to login.
    Maintenance/lockdown overlay restoration on reload is unchanged.
 2. **Connect workspace.** Staff enter the workspace slug and the device token
    from GGDesk Panel. The agent validates them with `GET /device/me`, requires
@@ -473,26 +532,32 @@ Full design and limitations: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §§
   existing Windows account and Windows credentials (for example a local
   administrator).
 - **Each PC needs kiosk and admin setup once:** the kiosk executable path must
-  be an absolute `.exe` path on that PC.
+  be an absolute `.exe` path on that PC (the installer installs
+  `%ProgramFiles%\GGDesk Kiosk\ggclient-kiosk.exe` by default).
 
 ### Operator setup
 
 ```powershell
 # Elevated PowerShell, on a supported Windows edition.
-# 1. Provision the device (token via stdin; see Commands above).
-Get-Content .\device-token.txt -Raw | .\ggclient-agent.exe provision
-Remove-Item .\device-token.txt
+# 0. Run the all-in-one installer first: it installs the kiosk under
+#    %ProgramFiles%\GGDesk Kiosk, installs %ProgramFiles%\GGClient\ggclient-agent.exe,
+#    seeds %ProgramData%\GGClient\agent.toml and starts GGClientAgent.
+#    Complete first-run setup either in the windowed kiosk wizard (recommended)
+#    or via CLI provisioning below (stop the running service first).
 
-# 2. Install and start the agent service; install registers SCM crash recovery.
-.\ggclient-agent.exe install
+# 1. Optional CLI provisioning (token via stdin; see Commands above).
+Stop-Service GGClientAgent
+Get-Content .\device-token.txt -Raw | "$env:ProgramFiles\GGClient\ggclient-agent.exe" provision
+Remove-Item .\device-token.txt
 Start-Service GGClientAgent
 
-# 3. Apply kiosk lockdown. Default maintenance window is 15 minutes (900 s).
-.\ggclient-agent.exe lockdown apply --kiosk-exe "C:\GGKiosk\ggclient-kiosk.exe" --maintenance-minutes 15
+# 2. Apply kiosk lockdown using the installed kiosk path (customize if you
+#    chose a different install directory). Default maintenance is 15 minutes.
+& "$env:ProgramFiles\GGClient\ggclient-agent.exe" lockdown apply --kiosk-exe "$env:ProgramFiles\GGDesk Kiosk\ggclient-kiosk.exe" --maintenance-minutes 15
 
-# 4. Inspect status; reboot when reboot_required is true (first Keyboard Filter
+# 3. Inspect status; reboot when reboot_required is true (first Keyboard Filter
 #    enable may land in needs_reboot with keyboard_filter_pending).
-.\ggclient-agent.exe lockdown status
+& "$env:ProgramFiles\GGClient\ggclient-agent.exe" lockdown status
 Restart-Computer
 ```
 
@@ -969,7 +1034,10 @@ and the next cycle retries from persisted state.
   Keyboard Filter enable may require one reboot before WEKF rules apply; the
   kiosk UI for staff dialogs/status is separate work in `apps/ggclient-kiosk`.
 - **No host-side game monitoring/stop, Tauri updater kiosk flow, offline
-  enforcement, MSI/MSIX packaging or installer.**
+  enforcement, code signing or MSI/MSIX packaging.** A Windows NSIS all-in-one
+  kiosk + agent installer and bundler hooks now exist in
+  `apps/ggclient-kiosk/src-tauri/` and `windows-kiosk.yml`, but have not been
+  executed or verified on a real Windows host.
 - **No .NET/C#/Electron artifacts.** The API gained the two device-token
   endpoints (`POST /device/staff-unlock`, `POST /device/maintenance-event`);
   `GGDesk/Panel`, Landing and `apps/ggclient-kiosk/**` were not modified by
@@ -998,8 +1066,9 @@ not verified until a Windows run/CI confirms it:
    then LocalSystem service decrypt) was broken on a clean Windows 11
    Enterprise VM on 2026-12-21 (user-scoped blobs, `0x80070003`), fixed to
    machine-scoped DPAPI, and must be re-verified on a real Windows VM via the
-   provision -> install -> start-service steps above (especially 3b) after
-   this change.
+   installer / provision -> service start steps above (especially 3b) after
+   this change. The kiosk setup wizard persists the token inside the running
+   LocalSystem service; the CLI path requires stopping the service first.
 2. SCM service host: `windows-service` dispatcher, start/stop/shutdown control
    handling, status reporting, `install`/`uninstall` via `sc.exe`, failure
    restart actions, and service-account config/state paths.

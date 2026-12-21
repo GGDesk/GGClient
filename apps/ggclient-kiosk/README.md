@@ -95,22 +95,53 @@ If `GGDESK_API_BASE_URL` / `VITE_GGDESK_API_BASE_URL` is pointed at a different 
 
 `src-tauri/capabilities/default.json` applies only to the `main` window and grants only `core:default`. No shell, filesystem, HTTP-plugin or generic IPC permissions are enabled, and no Tauri plugins are installed.
 
-### Window hardening
+### Window modes (windowed setup → locked kiosk)
 
-The single Tauri window in `src-tauri/tauri.conf.json` is configured as a kiosk frame:
+The single Tauri window in `src-tauri/tauri.conf.json` starts as a normal window
+so first-run setup is usable:
 
-- `title: "GGDesk Kiosk"`, `width: 1280`, `height: 715`, `center: true`
-- `fullscreen: true`, `decorations: false`, `resizable: false`, `skipTaskbar: true`, `alwaysOnTop: true`
-- No platform-specific (Windows-only) options are set, so the config stays valid on Linux.
+- `title: "GGDesk Kiosk"`, `width: 1280`, `height: 715`, `minWidth: 960`,
+  `minHeight: 600`, `center: true`
+- `fullscreen: false`, `decorations: true`, `resizable: true`,
+  `skipTaskbar: false`, `alwaysOnTop: false`
 
-In addition, `src-tauri/src/lib.rs` registers a Tauri 2 `on_window_event` handler on the `main` window that calls `api.prevent_close()` for `WindowEvent::CloseRequested`, so the window close control / Alt+F4 cannot dismiss the kiosk. Staff leave the kiosk through maintenance relock rather than closing the window. The CSP is unchanged: staff commands go through Tauri's own command channel and add no external connections.
+`src-tauri/src/lib.rs` manages `WindowModeState` and only enters locked kiosk
+presentation when `setup_completed && !needs_setup` (provisioned station with
+first-run setup finished). The transition is monotonic and applied from
+`get_setup_state`, `setup_complete` and `get_agent_status`; a background
+watcher re-checks `get_setup_state` every 3 s while windowed so a kiosk launched
+before the service is ready still locks once ready. Locked kiosk mode sets
+borderless, non-resizable, skip-taskbar, always-on-top, fullscreen; startup and
+setup states reset to the normal window (centered).
+
+The Tauri 2 `on_window_event` close guard calls `api.prevent_close()` for
+`WindowEvent::CloseRequested` **only while kiosk mode is active**, so the
+window can be closed during windowed setup but not after setup completes. Staff
+leave the locked kiosk through maintenance relock rather than closing the
+window. The CSP is unchanged: staff commands go through Tauri's own command
+channel and add no external connections.
+
+### Windows installer bundle
+
+`src-tauri/tauri.windows.conf.json` (merged only for Windows builds) enables
+the NSIS `perMachine` installer with `windows/installer-hooks.nsh` and bundles
+two resources: the staged `resources/ggclient-agent.exe` and
+`resources/agent.toml.example`. The agent binary is gitignored and staged by
+`.github/workflows/windows-kiosk.yml` after building it with the static CRT;
+local Windows Tauri builds must stage it first. The hook installs the agent and
+template into `%ProgramFiles%\GGClient`, seeds
+`%ProgramData%\GGClient\agent.toml` on first install only (including
+`kiosk_exe` and the installing user's `kiosk_sid` for first-run pipe access),
+registers/starts `GGClientAgent`, and on uninstall stops/removes the service
+and deletes the Program Files agent files while preserving ProgramData state.
+See the root README for the full installer flow and verification status.
 
 ## First-run setup wizard and café branding
 
 `App.tsx` has four phases: `booting | setup | login | home`. On startup (except the `?preview=home` browser preview, which restores its seeded session exactly as before) it calls `get_setup_state`:
 
-- `needs_setup: true` → full-screen `SetupWizard` (`src/components/SetupWizard.tsx` + `src/styles/setup.css`).
-- `needs_setup: false` (or if setup state can't be read) → customer login.
+- `needs_setup: true` → windowed `SetupWizard` (`src/components/SetupWizard.tsx` + `src/styles/setup.css`) with normal decorations/taskbar; the shell remains windowed and closable during setup.
+- `needs_setup: false` → customer login, and the shell transitions to locked fullscreen kiosk mode once `setup_completed && !needs_setup` is observed (or if setup state can't be read, it stays windowed on login).
 
 **Step 1 — Connect workspace.** Workspace slug and device token (password-style with show/hide), helper text explaining where to find them in GGDesk Panel, inline validation, disabled controls while connecting, and an inline error on invalid slug/token. On success the returned café name is shown (`Connected to <café name>`) and the wizard advances to game paths. If the station is already connected (setup was interrupted before completion) it resumes at Step 2 and refreshes games via `get_setup_games`.
 
@@ -217,7 +248,7 @@ Not verified / still open:
 
 - **Real Windows lockdown flow.** The staff unlock/relock and Windows maintenance session lifecycle depend on Engineer Backend's agent and on Windows itself (lockdown policy, `GGKiosk`, sign-out/sign-in, auto-expiry, reboot states). This crate only implements the kiosk UI and agent IPC contract; nothing here proves the real Windows lockdown end to end.
 - Real agent IPC end to end over the Windows named pipe and Unix socket, including the new `staff_unlock` / `staff_lock` / `get_lockdown_status` responses and their error codes (`invalid_credentials`, `forbidden`, `api_unreachable`, `rate_limited`, `maintenance_active`, `no_active_maintenance`, `lockdown_not_installed`, `invalid_request`, `agent_not_ready`, `unauthorized_client`, `unsupported_method`). Only the mapped paths are covered in preview (`invalid_credentials`) and by Rust unit tests for sanitizing/normalization.
-- Native Tauri runtime, fullscreen/decorations/skipTaskbar/alwaysOnTop behaviour, the close-request guard, WebView2/WebKitGTK rendering and installer packaging (NSIS/MSI, `.ico` resource embedding) on Windows and Linux. Browser verification used headless Chromium against the built `dist/`; a native Tauri window screenshot is still pending.
+- Native Tauri runtime window-mode transitions (windowed setup to fullscreen/decorations-off/skipTaskbar/alwaysOnTop kiosk), the kiosk-only close-request guard, WebView2/WebKitGTK rendering, and the NSIS installer execution/service seeding on Windows. Browser verification used headless Chromium against the built `dist/`; a native Tauri window screenshot and installer run are still pending on a real Windows VM.
 - Real API login/refresh end to end against the live API, including token expiry over time.
 - Windows service interactive-session launching: the agent starts the approved game detached in the station's interactive session, but that flow has not been exercised from this host.
 - Real agent first-run setup end to end against the live GGDesk API (`GET /device/me`, `GET /device/workspace`, `PUT /device/games/{id}/installation`) and the Windows executable-existence check were not exercised on this host; they are covered by unit/integration tests with fake APIs/path checkers and cross-compile checks only. The kiosk preview covers the setup UI flow with the in-memory mock.

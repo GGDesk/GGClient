@@ -20,6 +20,7 @@
 
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -34,8 +35,10 @@ use ggclient_ipc::{
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
 
+const WINDOW_LABEL: &str = "main";
+const WINDOW_MODE_WATCH_INTERVAL: Duration = Duration::from_secs(3);
 const DEFAULT_API_BASE_URL: &str = "https://ggapi.sparklee.space/api/v1";
 const DEFAULT_TENANT_SLUG: &str = "ggdesk";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -139,6 +142,102 @@ impl AppState {
         })?;
         *guard = None;
         Ok(())
+    }
+}
+
+/// Tracks whether the main window has transitioned into locked-down kiosk
+/// presentation. The transition is monotonic: once the station is provisioned
+/// and first-run setup is complete, transient agent errors cannot reopen the
+/// windowed setup frame or allow closing the window.
+pub struct WindowModeState {
+    kiosk: AtomicBool,
+}
+
+impl WindowModeState {
+    fn new() -> Self {
+        Self {
+            kiosk: AtomicBool::new(false),
+        }
+    }
+
+    fn is_kiosk(&self) -> bool {
+        self.kiosk.load(Ordering::SeqCst)
+    }
+
+    fn mark_kiosk(&self) -> bool {
+        !self.kiosk.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// The kiosk may only enter locked-down fullscreen mode after first-run setup
+/// has completed against a provisioned station. Any other state (setup wizard,
+/// unprovisioned station, or an unreadable agent status) stays windowed.
+fn should_enter_kiosk_mode(setup_completed: bool, needs_setup: bool) -> bool {
+    setup_completed && !needs_setup
+}
+
+fn apply_window_mode(window: &tauri::WebviewWindow, kiosk: bool) -> tauri::Result<()> {
+    if kiosk {
+        window.set_decorations(false)?;
+        window.set_resizable(false)?;
+        window.set_skip_taskbar(true)?;
+        window.set_always_on_top(true)?;
+        window.set_fullscreen(true)?;
+    } else {
+        window.set_fullscreen(false)?;
+        window.set_always_on_top(false)?;
+        window.set_skip_taskbar(false)?;
+        window.set_resizable(true)?;
+        window.set_decorations(true)?;
+        window.center()?;
+    }
+    Ok(())
+}
+
+/// Enters kiosk presentation only when `ready` is true and the window has not
+/// already transitioned. Returns true once the window is in kiosk mode.
+fn enter_kiosk_if_ready(app: &AppHandle, ready: bool) -> bool {
+    if !ready {
+        return false;
+    }
+    let state = app.state::<WindowModeState>();
+    if state.is_kiosk() {
+        return true;
+    }
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+        return false;
+    };
+    if apply_window_mode(&window, true).is_err() {
+        return false;
+    }
+    state.mark_kiosk();
+    true
+}
+
+fn sync_window_mode_from_status(app: &AppHandle, status: &AgentStatus) {
+    if should_enter_kiosk_mode(status.setup_completed, status.needs_setup) {
+        enter_kiosk_if_ready(app, true);
+    }
+}
+
+/// Background fallback for the startup race where the kiosk launches before
+/// the agent service is ready. While the window remains windowed it polls the
+/// read-only setup state and enters kiosk mode once setup is complete.
+async fn watch_for_kiosk_mode(app: AppHandle) {
+    loop {
+        if app.state::<WindowModeState>().is_kiosk() {
+            return;
+        }
+        if let Ok(value) = ipc_request("get_setup_state", json!({})).await {
+            if let Ok(wire) = serde_json::from_value::<SetupStateWire>(value) {
+                if should_enter_kiosk_mode(!wire.needs_setup, wire.needs_setup)
+                    && enter_kiosk_if_ready(&app, true)
+                {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(WINDOW_MODE_WATCH_INTERVAL).await;
     }
 }
 
@@ -1217,7 +1316,7 @@ async fn refresh_customer(state: State<'_, AppState>) -> Result<CustomerEnvelope
 }
 
 #[tauri::command]
-async fn get_agent_status() -> Result<AgentStatus, CommandError> {
+async fn get_agent_status(app: AppHandle) -> Result<AgentStatus, CommandError> {
     let result = ipc_request("get_status", json!({})).await?;
     let status: GetStatusResult = serde_json::from_value(result).map_err(|_| {
         CommandError::new(
@@ -1227,7 +1326,7 @@ async fn get_agent_status() -> Result<AgentStatus, CommandError> {
     })?;
     let station_name = status.pc_name.trim();
     let workspace_name = status.workspace_name.trim();
-    Ok(AgentStatus {
+    let agent_status = AgentStatus {
         station_name: if station_name.is_empty() {
             "GGDesk Station".to_string()
         } else {
@@ -1241,7 +1340,9 @@ async fn get_agent_status() -> Result<AgentStatus, CommandError> {
         },
         needs_setup: status.needs_setup,
         setup_completed: status.setup_completed,
-    })
+    };
+    sync_window_mode_from_status(&app, &agent_status);
+    Ok(agent_status)
 }
 
 #[tauri::command]
@@ -1344,15 +1445,21 @@ async fn get_lockdown_status() -> Result<LockdownStatus, CommandError> {
 }
 
 #[tauri::command]
-async fn get_setup_state() -> Result<SetupState, CommandError> {
+async fn get_setup_state(app: AppHandle) -> Result<SetupState, CommandError> {
     let result = setup_ipc_request("get_setup_state", json!({})).await?;
     let wire: SetupStateWire =
         serde_json::from_value(result).map_err(|_| setup_invalid_agent_response())?;
+    // The agent reports `needs_setup: false` only when the station is
+    // connected and setup has completed.
+    let kiosk_ready = should_enter_kiosk_mode(!wire.needs_setup, wire.needs_setup);
     let games = wire
         .games
         .into_iter()
         .map(normalize_setup_game)
         .collect::<Result<Vec<_>, _>>()?;
+    if kiosk_ready {
+        enter_kiosk_if_ready(&app, true);
+    }
     Ok(SetupState {
         needs_setup: wire.needs_setup,
         workspace: normalize_setup_workspace(wire.workspace),
@@ -1447,6 +1554,7 @@ async fn setup_set_game_path(
 
 #[tauri::command(rename_all = "snake_case")]
 async fn setup_complete(
+    app: AppHandle,
     game_ids: Option<Vec<String>>,
 ) -> Result<SetupCompleteResult, CommandError> {
     let params = match game_ids {
@@ -1468,6 +1576,7 @@ async fn setup_complete(
     if !wire.completed {
         return Err(setup_invalid_agent_response());
     }
+    enter_kiosk_if_ready(&app, true);
     Ok(SetupCompleteResult { completed: true })
 }
 
@@ -1477,14 +1586,31 @@ pub fn run() {
         .setup(|app| {
             let state = AppState::new()?;
             app.manage(state);
+            app.manage(WindowModeState::new());
+            let handle = app.handle().clone();
+            // Start windowed so first-run setup is usable (movable, closeable
+            // while configuring). Kiosk presentation is applied only after the
+            // station is provisioned and setup has completed.
+            if let Some(window) = handle.get_webview_window(WINDOW_LABEL) {
+                let _ = apply_window_mode(&window, false);
+            }
+            tauri::async_runtime::spawn(watch_for_kiosk_mode(handle));
             Ok(())
         })
         .on_window_event(|window, event| {
-            // The kiosk window cannot be closed with the window close button
-            // or Alt+F4; staff end maintenance through the agent instead.
-            if window.label() == "main" {
+            // Once setup is complete the kiosk window cannot be closed with
+            // the window close button or Alt+F4; staff end maintenance through
+            // the agent instead. While windowed (first-run setup) closing is
+            // allowed.
+            if window.label() == WINDOW_LABEL {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
+                    let locked = window
+                        .app_handle()
+                        .try_state::<WindowModeState>()
+                        .is_some_and(|state| state.is_kiosk());
+                    if locked {
+                        api.prevent_close();
+                    }
                 }
             }
         })
@@ -1512,6 +1638,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kiosk_mode_requires_completed_setup_and_no_pending_setup() {
+        assert!(should_enter_kiosk_mode(true, false));
+        assert!(!should_enter_kiosk_mode(false, false));
+        assert!(!should_enter_kiosk_mode(true, true));
+        assert!(!should_enter_kiosk_mode(false, true));
+    }
 
     #[test]
     fn accepts_a_trimmed_staff_email_within_bounds() {
@@ -1573,18 +1707,20 @@ mod tests {
 
     #[test]
     fn superadmin_unlock_validates_password_and_builds_strict_params() {
-        assert_eq!(
-            validate_superadmin_password("s".into()).unwrap(),
-            "s"
-        );
+        assert_eq!(validate_superadmin_password("s".into()).unwrap(), "s");
         assert!(validate_superadmin_password("x".repeat(MAX_SUPERADMIN_PASSWORD_CHARS)).is_ok());
         let empty = validate_superadmin_password(String::new()).unwrap_err();
         assert_eq!(empty.code, "invalid_request");
         assert_eq!(empty.message, "Enter the super admin password.");
-        let long =
-            validate_superadmin_password("x".repeat(MAX_SUPERADMIN_PASSWORD_CHARS + 1)).unwrap_err();
+        let long = validate_superadmin_password("x".repeat(MAX_SUPERADMIN_PASSWORD_CHARS + 1))
+            .unwrap_err();
         assert_eq!(long.code, "invalid_request");
-        for bad in ["bad\npassword", "bad\rpassword", "bad\0password", "bad\tpassword"] {
+        for bad in [
+            "bad\npassword",
+            "bad\rpassword",
+            "bad\0password",
+            "bad\tpassword",
+        ] {
             let error = validate_superadmin_password(bad.into()).unwrap_err();
             assert_eq!(error.code, "invalid_request");
             assert!(!error.message.contains(bad));

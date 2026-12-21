@@ -16,3 +16,6 @@ apps/ggclient-kiosk/src-tauri/gen/
 *.toml.local
 agent.toml
 device-token*
+
+# Staged by CI for the Windows kiosk installer bundle (never commit binaries)
+apps/ggclient-kiosk/src-tauri/resources/ggclient-agent.exe

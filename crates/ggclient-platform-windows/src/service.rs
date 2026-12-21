@@ -152,12 +152,18 @@ fn run_sc(args: &[&str]) -> Result<(), PlatformError> {
         .output()
         .map_err(PlatformError::Io)?;
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
         return Err(PlatformError::Message(format!(
             "sc.exe {} exited with {}: {}",
             args.join(" "),
             output.status,
-            stderr.trim()
+            detail
         )));
     }
     Ok(())
@@ -169,9 +175,14 @@ pub const SERVICE_RECOVERY_ACTIONS: &str = "restart/5000/restart/10000/restart/3
 
 /// Registers `ggclient-agent.exe service` with SCM (`start= auto`) and
 /// configures automatic recovery so the kiosk guard restarts after a crash.
+/// Re-running on an existing service updates its binary path and settings, so
+/// upgrades and installer re-runs are idempotent.
 pub fn install_service(binary_path: &Path) -> Result<(), PlatformError> {
+    // Best effort on upgrades: stop an existing running service before
+    // reconfiguring it (a fresh install fails this call harmlessly).
+    let _ = run_sc(&["stop", SERVICE_NAME]);
     let bin_path = format!("\"{}\" service", binary_path.display());
-    run_sc(&[
+    if let Err(create_err) = run_sc(&[
         "create",
         SERVICE_NAME,
         "binPath=",
@@ -180,7 +191,24 @@ pub fn install_service(binary_path: &Path) -> Result<(), PlatformError> {
         "auto",
         "DisplayName=",
         SERVICE_DISPLAY_NAME,
-    ])?;
+    ]) {
+        // `sc.exe create` fails when the service already exists (upgrade or
+        // reinstall). Update the existing registration instead.
+        if let Err(update_err) = run_sc(&[
+            "config",
+            SERVICE_NAME,
+            "binPath=",
+            &bin_path,
+            "start=",
+            "auto",
+            "DisplayName=",
+            SERVICE_DISPLAY_NAME,
+        ]) {
+            return Err(PlatformError::Message(format!(
+                "failed to create or update {SERVICE_NAME}: create: {create_err}; update: {update_err}"
+            )));
+        }
+    }
     run_sc(&[
         "failure",
         SERVICE_NAME,

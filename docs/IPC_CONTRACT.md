@@ -15,7 +15,11 @@ prefix followed by UTF-8 JSON, max frame 64 KiB, per-request timeout 10 s
 
 1. **Pipe DACL / socket permissions.**
    - Kiosk pipe: SYSTEM, Builtin Administrators, and the configured kiosk user
-     SID when configured.
+     SID when configured. The all-in-one installer seeds `kiosk_sid` (installing
+     user) and `kiosk_exe` on first install so an unelevated kiosk can complete
+     first-run setup against the LocalSystem service; once lockdown is applied,
+     the persisted lockdown `kiosk_sid`/`kiosk_exe` (dedicated `GGKiosk`
+     account and installed kiosk path) override config.
    - Admin pipe: SYSTEM and Builtin Administrators **only**; the kiosk SID is
      never granted access.
    - Linux development sockets: mode `0600`, and every accepted connection is
