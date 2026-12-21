@@ -1,0 +1,84 @@
+name: Windows Kiosk Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-kiosk:
+    name: Build GGDesk Kiosk NSIS installer
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm 9.15.9
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/ggclient-kiosk/pnpm-lock.yaml
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/ggclient-kiosk/src-tauri -> target
+
+      - name: Install kiosk frontend dependencies
+        working-directory: apps/ggclient-kiosk
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Tauri CLI (prebuilt binary, no source compile)
+        run: npm install --global @tauri-apps/cli@^2
+
+      - name: Build kiosk and NSIS installer
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: apps/ggclient-kiosk
+          tauriScript: tauri
+          args: --bundles nsis
+          includeUpdaterJson: false
+
+      - name: Generate installer SHA-256 checksum and verify raw executable
+        shell: pwsh
+        working-directory: apps/ggclient-kiosk
+        run: |
+          $releaseDir = "src-tauri\target\release"
+          $nsisDir = Join-Path $releaseDir "bundle\nsis"
+          $installers = @(Get-ChildItem -Path $nsisDir -Filter "*.exe" -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one NSIS installer in $nsisDir, found $($installers.Count)"
+          }
+          $installer = $installers[0]
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $installer.FullName).Hash.ToLowerInvariant()
+          $checksumPath = Join-Path $nsisDir "$($installer.Name).sha256"
+          "$hash  $($installer.Name)" | Set-Content -Encoding ascii -Path $checksumPath
+          Get-Content $checksumPath
+
+          $kioskExe = Join-Path $releaseDir "ggclient-kiosk.exe"
+          if (-not (Test-Path -Path $kioskExe -PathType Leaf)) {
+            throw "Expected raw kiosk executable at $kioskExe"
+          }
+          Get-Item $kioskExe | Select-Object Name, Length
+
+      - name: Upload kiosk Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ggdesk-kiosk-windows
+          path: |
+            apps/ggclient-kiosk/src-tauri/target/release/bundle/nsis/*.exe
+            apps/ggclient-kiosk/src-tauri/target/release/bundle/nsis/*.exe.sha256
+            apps/ggclient-kiosk/src-tauri/target/release/ggclient-kiosk.exe
+          if-no-files-found: error
