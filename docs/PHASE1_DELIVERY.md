@@ -25,7 +25,7 @@ Status: **delivered and verified on Linux; Windows-only parts written and cross-
 ## Known gaps (honest list)
 
 - Windows-only behaviour **not yet executed on Windows**: DPAPI round-trip, SCM lifecycle/install/uninstall, named-pipe DACL + client verification, `Global\GGClient.Agent` mutex, Windows hardware fields, native `.exe` link, Windows CI run.
-- Windows state-directory ACL hardening is not implemented yet (DPAPI + file checks are; installer-time ACLs land with packaging).
+- Windows state-directory ACL hardening is now implemented (protected DACL, SYSTEM/Administrators/service-token ACEs, applied before logging/store access; fail-fast for provision/service, warn-continue for console). Runtime behaviour on Windows is still unverified until run on a Windows host; see README manual icacls checks.
 - Linux `dev-secret-file` fallback is for development/tests only and is not production credential protection.
 - `status` CLI prints `ping` only; full `get_status` is available over IPC.
 - Out of Phase 1 scope by design: game launching/monitoring (Phase 2), Tauri kiosk (Phase 3, also blocked on API device-session endpoints), staff access (Phase 4), offline enforcement + Shell Launcher lockdown (Phase 5).

@@ -961,8 +961,10 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     }
-    // On Windows the file contains DPAPI ciphertext only; restricting the
-    // state-directory ACL is a deployment/installer responsibility in Phase 1.
+    // On Windows the file contains DPAPI ciphertext only; the agent startup
+    // paths harden the state-directory ACL before opening the store or writing
+    // this file, so `device-token.dpapi` inherits the protected
+    // SYSTEM/Administrators/current-user DACL.
     fs::rename(&tmp, path)?;
     #[cfg(unix)]
     {

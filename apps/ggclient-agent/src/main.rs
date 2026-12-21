@@ -2,7 +2,7 @@
 //! local status client.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -103,6 +103,118 @@ fn load_config() -> Result<Config, String> {
     Config::load(&path).map_err(|err| err.to_string())
 }
 
+/// Startup context that selects the state-directory ACL failure policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupMode {
+    Provision,
+    Console,
+    /// Constructed by the Windows SCM entry point and by the portable policy
+    /// tests; non-Windows normal builds return the explicit unsupported error
+    /// in `cmd_service` before selecting a startup mode.
+    #[allow(dead_code)]
+    Service,
+}
+
+impl StartupMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Provision => "provision",
+            Self::Console => "console",
+            Self::Service => "service",
+        }
+    }
+
+    fn acl_failure_policy(self) -> StateDirAclFailurePolicy {
+        match self {
+            // Provisioning creates the state directory and credential file, and
+            // service startup runs unattended: never continue with weak ACLs.
+            Self::Provision | Self::Service => StateDirAclFailurePolicy::FailFast,
+            // Console dev mode warns loudly and continues on ACL failure.
+            Self::Console => StateDirAclFailurePolicy::WarnContinue,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateDirAclFailurePolicy {
+    FailFast,
+    WarnContinue,
+}
+
+fn prepare_state_dir_with<F>(
+    state_dir: &Path,
+    policy: StateDirAclFailurePolicy,
+    harden: F,
+) -> Result<Option<ggclient_platform_windows::AclError>, String>
+where
+    F: FnOnce(&Path) -> Result<(), ggclient_platform_windows::AclError>,
+{
+    // Create/ensure the state directory before hardening it, and before logs,
+    // SQLite WAL files or device-token.dpapi are created, so children inherit
+    // the protected DACL.
+    std::fs::create_dir_all(state_dir).map_err(|err| {
+        format!(
+            "cannot create state directory {}: {err}",
+            state_dir.display()
+        )
+    })?;
+    match harden(state_dir) {
+        Ok(()) => Ok(None),
+        Err(err) => match policy {
+            StateDirAclFailurePolicy::FailFast => Err(format!(
+                "state-directory ACL hardening failed for {}: {err}; refusing to continue",
+                state_dir.display()
+            )),
+            StateDirAclFailurePolicy::WarnContinue => Ok(Some(err)),
+        },
+    }
+}
+
+fn prepare_state_dir(
+    state_dir: &Path,
+    mode: StartupMode,
+) -> Result<Option<ggclient_platform_windows::AclError>, String> {
+    prepare_state_dir_with(
+        state_dir,
+        mode.acl_failure_policy(),
+        ggclient_platform_windows::harden_directory_acl,
+    )
+}
+
+fn log_state_dir_prepared(
+    state_dir: &Path,
+    mode: StartupMode,
+    acl_warning: Option<&ggclient_platform_windows::AclError>,
+) {
+    if let Some(err) = acl_warning {
+        eprintln!(
+            "ggclient-agent: WARNING: state-directory ACL hardening failed for {}: {err}; continuing in console dev mode",
+            state_dir.display()
+        );
+        tracing::error!(
+            error = %err,
+            path = %state_dir.display(),
+            mode = mode.as_str(),
+            "state-directory ACL hardening failed; continuing because console dev mode uses warn-continue"
+        );
+        return;
+    }
+    #[cfg(windows)]
+    tracing::info!(
+        path = %state_dir.display(),
+        mode = mode.as_str(),
+        acl = "protected-system-admins-current-user",
+        "state directory prepared and ACL hardened"
+    );
+    #[cfg(not(windows))]
+    tracing::info!(
+        path = %state_dir.display(),
+        mode = mode.as_str(),
+        acl = "windows-only-noop",
+        "state directory prepared; ACL hardening is Windows-only and was skipped on this platform"
+    );
+}
+
 fn init_logging(config: &Config) -> Result<WorkerGuard, String> {
     let logs_dir = config.state_dir().join("logs");
     std::fs::create_dir_all(&logs_dir)
@@ -167,8 +279,10 @@ fn open_store(state_dir: &std::path::Path) -> Result<(SharedStore, Option<PathBu
 
 async fn cmd_provision() -> Result<(), String> {
     let config = load_config()?;
-    let _log_guard = init_logging(&config)?;
     let state_dir = config.state_dir();
+    let acl_warning = prepare_state_dir(&state_dir, StartupMode::Provision)?;
+    let _log_guard = init_logging(&config)?;
+    log_state_dir_prepared(&state_dir, StartupMode::Provision, acl_warning.as_ref());
     let _instance_lock = platform_instance_guard(&state_dir)
         .acquire()
         .map_err(|err| err.to_string())?;
@@ -270,12 +384,14 @@ async fn cmd_status() -> Result<(), String> {
 /// Opens the single-instance guard, state store, API client and IPC handler,
 /// then runs heartbeat/sync loops and the IPC server until `stop` resolves or a
 /// loop/server fails. Shared by console mode and the Windows SCM entry point.
-async fn run_agent_stack<F>(config: Config, stop: F) -> Result<(), String>
+async fn run_agent_stack<F>(config: Config, mode: StartupMode, stop: F) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send,
 {
-    let _log_guard = init_logging(&config)?;
     let state_dir = config.state_dir();
+    let acl_warning = prepare_state_dir(&state_dir, mode)?;
+    let _log_guard = init_logging(&config)?;
+    log_state_dir_prepared(&state_dir, mode, acl_warning.as_ref());
     let _instance_lock = platform_instance_guard(&state_dir)
         .acquire()
         .map_err(|err| {
@@ -415,7 +531,7 @@ where
 
 async fn cmd_run() -> Result<(), String> {
     let config = load_config()?;
-    run_agent_stack(config, async {
+    run_agent_stack(config, StartupMode::Console, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await
@@ -429,7 +545,7 @@ fn cmd_service() -> Result<(), String> {
             .enable_all()
             .build()
             .map_err(|err| format!("failed to start tokio runtime: {err}"))?;
-        runtime.block_on(run_agent_stack(config, stop.wait()))
+        runtime.block_on(run_agent_stack(config, StartupMode::Service, stop.wait()))
     })
     .map_err(|err| err.to_string())
 }
@@ -454,4 +570,82 @@ fn cmd_uninstall() -> Result<(), String> {
     ggclient_platform_windows::uninstall_service().map_err(|err| err.to_string())?;
     println!("GGClient Agent service removed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use ggclient_platform_windows::AclError;
+
+    static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "ggclient-agent-{label}-{}-{id}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn acl_failure_policy_fails_fast_for_provision_and_service_and_warns_for_console() {
+        assert_eq!(
+            StartupMode::Provision.acl_failure_policy(),
+            StateDirAclFailurePolicy::FailFast
+        );
+        assert_eq!(
+            StartupMode::Service.acl_failure_policy(),
+            StateDirAclFailurePolicy::FailFast
+        );
+        assert_eq!(
+            StartupMode::Console.acl_failure_policy(),
+            StateDirAclFailurePolicy::WarnContinue
+        );
+    }
+
+    #[test]
+    fn fail_fast_state_dir_preparation_propagates_typed_acl_error() {
+        let state_dir = unique_temp_dir("acl-fail-fast");
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let synthetic = AclError::InvalidPath {
+            path: state_dir.clone(),
+            reason: "synthetic test failure",
+        };
+        let mut calls = 0;
+        let result =
+            prepare_state_dir_with(&state_dir, StateDirAclFailurePolicy::FailFast, |path| {
+                calls += 1;
+                assert_eq!(path, state_dir);
+                Err(synthetic.clone())
+            });
+        assert_eq!(calls, 1);
+        assert!(state_dir.is_dir());
+        let message = result.unwrap_err();
+        assert!(message.contains("state-directory ACL hardening failed"));
+        assert!(message.contains("synthetic test failure"));
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn warn_continue_state_dir_preparation_returns_acl_error_for_loud_logging() {
+        let state_dir = unique_temp_dir("acl-warn-continue");
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let synthetic = AclError::InvalidPath {
+            path: state_dir.clone(),
+            reason: "synthetic test failure",
+        };
+        let mut calls = 0;
+        let result =
+            prepare_state_dir_with(&state_dir, StateDirAclFailurePolicy::WarnContinue, |path| {
+                calls += 1;
+                assert_eq!(path, state_dir);
+                Err(synthetic.clone())
+            });
+        assert_eq!(calls, 1);
+        assert!(state_dir.is_dir());
+        assert_eq!(result.unwrap(), Some(synthetic));
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 }

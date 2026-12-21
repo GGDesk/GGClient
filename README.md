@@ -17,7 +17,7 @@ GGClient/
 │   ├── ggclient-agent-core/       config, heartbeat/backoff, sync, command pipeline, IPC handler
 │   ├── ggclient-agent-storage/    SQLite WAL state, migrations, token file, corruption recovery
 │   ├── ggclient-ipc/              framing, dispatch, Unix dev socket, Windows named-pipe server
-│   └── ggclient-platform-windows/ DPAPI, SCM service host, global mutex, hardware info
+│   └── ggclient-platform-windows/ DPAPI, state-dir ACL hardening, SCM service host, global mutex, hardware info
 ├── .github/workflows/windows.yml  Windows CI (fmt, clippy, test, release build)
 └── docs/                          binding specification (read-only)
 ```
@@ -175,6 +175,114 @@ On startup, a corrupt/unreadable database is moved to
 is left in place so a provisioned token can still be read. A journal entry
 `storage.corrupt_recovered` records the recovery.
 
+### Windows state-directory ACL hardening
+
+On Windows, the `provision` path and both `service` and `run`/`console`
+startup paths create/ensure the state directory (`%ProgramData%\GGClient` by
+default) and call `harden_directory_acl(path)` before logs, SQLite or the
+credential file are opened. `harden_directory_acl` (in
+`ggclient-platform-windows`) uses `SetEntriesInAclW` and
+`SetNamedSecurityInfoW` with `DACL_SECURITY_INFORMATION |
+PROTECTED_DACL_SECURITY_INFORMATION` to replace the directory DACL with a
+protected DACL. Inherited ACEs are removed and the only explicit allow ACEs
+are:
+
+- `NT AUTHORITY\SYSTEM` (`S-1-5-18`): full control (`FILE_ALL_ACCESS`,
+  `icacls` `(F)`).
+- `BUILTIN\Administrators` (`S-1-5-32-544`): full control (`(F)`).
+- The current process token user SID (the provisioning account, console user
+  or service account): Modify = read + write + execute + delete
+  (`FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE`,
+  mask `0x001301BF`, `icacls` `(M)`). If the token user is LocalSystem or the
+  Builtin Administrators SID, that duplicate lower-rights ACE is omitted
+  because the existing full-control ACE already covers it.
+
+Every ACE carries `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`
+(`(OI)(CI)`). `SetNamedSecurityInfoW` propagates the inheritable ACEs to
+existing child objects, and new children inherit when created, so `logs/`,
+`agent.db` and its WAL/SHM files, and `device-token.dpapi` inherit the
+restricted directory DACL. The DPAPI protector (`DpapiProtector`) is
+unchanged: `device-token.dpapi` still contains DPAPI ciphertext, not plaintext
+or a password; the ACL limits which Windows identities can read the
+ciphertext file. Ownership and the SACL are not changed.
+
+Failure policy:
+
+- `provision` and Windows `service` mode are **fail-fast**. Any ACL error
+  propagates as the typed `AclError` (operation and Windows error/HRESULT
+  code). `provision` prints it on stderr and exits nonzero without opening
+  logs, SQLite or the token file; Windows `service` mode returns the error to
+  the SCM host and refuses to run the agent without opening state files.
+- `run`/`console` dev mode is **warn-continue**. It prints and logs the
+  `AclError` at error level (including a loud warning on stderr), then
+  continues so local development can proceed even when ACL updates are not
+  permitted.
+- Non-Windows builds provide the same `harden_directory_acl(path)` signature
+  as a logged no-op (`state-directory ACL hardening is Windows-only`) and
+  this `windows-only-noop` outcome is also recorded in startup logs.
+
+Expected `icacls`-style output on a fresh provision run as an administrator
+(domain/account names vary; when the service runs as LocalSystem the third
+line is absent because it duplicates SYSTEM):
+
+```text
+C:\ProgramData\GGClient NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+                        BUILTIN\Administrators:(OI)(CI)(F)
+                        CONTOSO\admin-user:(OI)(CI)(M)
+```
+
+If the service is configured under a dedicated account, startup as that
+service account re-applies the DACL using its token user SID, so that account
+appears as the third `(OI)(CI)(M)` entry. There must be no `(I)` inherited
+entries on the directory itself and no `Users`, `Authenticated Users`,
+`Everyone` or other allow ACEs. `icacls` on
+`device-token.dpapi` (and other files/directories below `GGClient`) should show
+only the same identities marked as inherited `(I)`, with `(F)`/`(F)`/`(M)`
+rights.
+
+Manual verification steps on a real Windows test host (elevated PowerShell):
+
+```powershell
+# 1. Build on Windows, configure the API URL, and provision as an elevated
+#    administrator (or as the intended dedicated service account).
+cd C:\path\to\GGClient
+$env:GGDESK_API_BASE_URL = 'https://ggdesk.example.test/api/v1'
+Get-Content .\device-token.txt -Raw | .\ggclient-agent.exe provision
+
+# 2. Inspect the directory and credential-file DACLs.
+icacls "$env:ProgramData\GGClient"
+icacls "$env:ProgramData\GGClient\device-token.dpapi"
+# Expect directory: SYSTEM (F), Administrators (F), and the provisioning
+# user (M), all with (OI)(CI), with no inherited (I) entries.
+# Expect token file: the same ACEs inherited (I), in particular no Users /
+# Authenticated Users / Everyone; DPAPI ciphertext remains unchanged.
+
+# 3. Service startup re-hardens for the service token user. The default
+#    install runs as LocalSystem; for a dedicated account configure that
+#    service account first, then start the service.
+.\ggclient-agent.exe install
+Start-Service GGClientAgent
+icacls "$env:ProgramData\GGClient"
+icacls "$env:ProgramData\GGClient\device-token.dpapi"
+# Expect SYSTEM (F) and Administrators (F) when running as LocalSystem, or
+# those two plus the dedicated service account (M) when configured with one.
+# No inherited entries remain on the directory; the token file inherits the
+# restricted DACL.
+
+# 4. As an unprivileged standard user (new non-elevated PowerShell/CMD):
+#    attempt to read the token file and list the state directory.
+Get-Content -LiteralPath "$env:ProgramData\GGClient\device-token.dpapi"
+# Expected error: Access to the path 'C:\ProgramData\GGClient\device-token.dpapi' is denied.
+cmd /c type "%ProgramData%\GGClient\device-token.dpapi"
+# Expected output: Access is denied.
+```
+
+For the failure policy, an ACL failure (for example running `provision` or
+the service as an account without `WRITE_DAC` on an existing directory) must
+fail with `state-directory ACL hardening failed ...`; `provision` exits
+nonzero, Windows `service` mode refuses to start, and in contrast
+`ggclient-agent.exe run` logs the error loudly and continues.
+
 ## Phase 1 behavior
 
 ### Heartbeat and backoff
@@ -242,6 +350,11 @@ and the next cycle retries from persisted state.
   fixed application entropy (`APP_ENTROPY`); decryption is machine/user-bound
   via DPAPI. On Linux only the feature-gated `dev-secret-file` fallback exists
   (0600 file, startup warning, never enabled for Windows target builds).
+- On Windows the state directory gets a protected DACL with explicit allow
+  ACEs only for LocalSystem, Builtin Administrators and the current process
+  token user SID (see [Windows state-directory ACL hardening](#windows-state-directory-acl-hardening));
+  the DPAPI-encrypted `device-token.dpapi` inherits that restricted DACL.
+  Non-Windows builds log `harden_directory_acl` as a Windows-only no-op.
 - SQLite uses WAL mode, foreign keys, `busy_timeout`, and transactional
   schema migrations via `PRAGMA user_version` (v1 matches `docs/LOCAL_STATE.md`).
 - API base URL validation rejects embedded credentials, query strings,
@@ -252,10 +365,12 @@ and the next cycle retries from persisted state.
 - **Linux dev fallback is not production security.** `dev-secret-file` is
   compiled only for non-Windows builds/tests; the ciphertext file is mode 0600
   and a warning is logged, but it is not DPAPI.
-- **Windows state-directory ACL hardening is not implemented.** The token file
-  contains DPAPI ciphertext only, and the IPC pipe has an explicit DACL, but
-  restricting `%ProgramData%\GGClient` to SYSTEM/Administrators is left to
-  deployment/installer work (the future installer is out of scope here).
+- **Windows state-directory ACL hardening is implemented but not yet
+  exercised on a real Windows host.** Linux tests cover the portable SID/ACE
+  planner and failure policy; the `SetNamedSecurityInfoW` call is
+  cross-checked for `x86_64-pc-windows-gnu` only. The actual `icacls` result,
+  inherited `device-token.dpapi` ACL, and standard-user access denial remain
+  on the manual Windows verification list above.
 - **`status` prints `ping` only.** `get_status` is implemented on the IPC
   protocol/handler and covered by tests, but the CLI `status` subcommand
   deliberately prints the `ping` result as required by the Phase 1 task.
@@ -297,13 +412,22 @@ not verified until a Windows run/CI confirms it:
    (`windows-latest` workflow); Linux cross-linking stopped at missing MinGW
    runtime/import-library support in the local Zig setup, so the `.exe` was not
    produced here.
-7. File ACLs for `%ProgramData%\GGClient` (not implemented, see limitations).
+7. State-directory ACL hardening on Windows:
+   `OpenProcessToken`/`GetTokenInformation(TokenUser)` +
+   `ConvertSidToStringSidW`, `SetEntriesInAclW`, `SetNamedSecurityInfoW`
+   with a protected DACL, propagation of the restricted ACL to
+   `device-token.dpapi`/logs/database, the expected `icacls` output, failure
+   fail-fast/warn-continue behavior, and standard-user access denial. Linux
+   tests cover only the portable SID bytes, ACE list selection, and failure
+   policy.
 
-## Verification performed on Linux (Phase 1 delivery)
+## Verification performed on Linux (Phase 1 + ACL follow-up)
 
 - `cargo fmt --all -- --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean.
-- `cargo test --workspace` — 43 tests passed:
+- `cargo test --workspace` — 53 tests passed:
+  - `ggclient-agent` binary: 3 (ACL failure policy: provision/service
+    fail-fast, console warn-continue; state-dir error propagation tests).
   - `ggclient-agent-core`: 21 (config/Toml/env validation, dev single-instance
     lock, heartbeat cadence/jitter/backoff/Retry-After/401, provisioning and
     no-plaintext-token, IPC handler ping/get_status, allowlist, command
@@ -320,8 +444,10 @@ not verified until a Windows run/CI confirms it:
     validation, Unix socket handshake/round-trip/journal, peer-UID rejection,
     malformed frame error; Unix-only tests are `cfg(unix)` and skipped on
     Windows targets).
-  - `ggclient-platform-windows`: 3 portable tests (hardware info shape,
-    non-Windows explicit unsupported service install/DPAPI).
+  - `ggclient-platform-windows`: 10 portable tests (hardware info shape,
+    non-Windows explicit unsupported service install/DPAPI, SID binary
+    encoding/validation, ACE selection/deduplication/inheritance flags, and
+    non-Windows logged no-op ACL hardening).
 - Linux binary smoke test (local stub API, temp state dir):
   `ggclient-agent provision` read the token from stdin and printed the JSON
   summary; `ggclient-agent run` sent `GET /device/me`, `POST
@@ -336,16 +462,18 @@ not verified until a Windows run/CI confirms it:
 - Windows target (cross): `cargo check --workspace --all-targets --target
   x86_64-pc-windows-gnu` and `cargo clippy --workspace --all-targets --target
   x86_64-pc-windows-gnu -- -D warnings` — clean. Native Windows
-  build/test/CI execution remains unverified.
+  build/test/CI execution and Windows runtime ACL verification remain
+  unverified.
 
 ## Next steps
 
 1. Push and let `.github/workflows/windows.yml` run on `windows-latest`;
    resolve any Windows-native runtime failures.
 2. Manually verify DPAPI, service install/start/stop/uninstall, named-pipe
-   status/DACL, process-path enforcement and global mutex on a Windows VM.
+   status/DACL, process-path enforcement, global mutex, and the Windows
+   state-directory ACL checks above (`icacls`, inherited
+   `device-token.dpapi`, standard-user `Access is denied`) on a Windows VM.
 3. Run an integration smoke against the real Python API + pgserver for
    device provisioning/heartbeat/sync/ack.
-4. Add Windows state-directory ACL setup during installation (future Phase).
-5. Phase 2: game launching/monitoring and host-side allowlist work; Phase 3:
+4. Phase 2: game launching/monitoring and host-side allowlist work; Phase 3:
    Tauri kiosk + `launch_game`/session methods; later: offline enforcement.

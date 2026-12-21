@@ -1,12 +1,14 @@
 //! Windows platform integration for GGClient Agent.
 //!
-//! Portable pieces (hardware info shape, error types) compile on Linux.
-//! Windows-only implementations (DPAPI, SCM, named-pipe DACL) live behind
-//! `cfg(windows)` and are written-but-untested on this Linux host until run
-//! on Windows CI or a real Windows machine.
+//! Portable pieces (SID/ACE ACL planning, hardware info shape, error types)
+//! compile on Linux. Windows-only implementations (DPAPI, state-directory ACL
+//! hardening, SCM, named-pipe DACL) live behind `cfg(windows)` and are
+//! written-but-untested on this Linux host until run on Windows CI or a real
+//! Windows machine.
 
 use serde_json::{json, Value};
 
+pub mod acl;
 pub mod hardware;
 pub mod protector;
 
@@ -15,6 +17,7 @@ pub mod instance;
 #[cfg(windows)]
 pub mod service;
 
+pub use acl::{harden_directory_acl, AclError};
 pub use hardware::hardware_info;
 pub use protector::DpapiProtector;
 
