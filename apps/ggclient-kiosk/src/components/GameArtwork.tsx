@@ -24,7 +24,7 @@ function GeneratedCover({ game }: { game: Pick<Game, "game_id" | "name"> }) {
   );
 }
 
-function RemoteArtwork({ src, game }: { src: string; game: Game }) {
+function RemoteArtwork({ src, game, eager = false }: { src: string; game: Game; eager?: boolean }) {
   const [failed, setFailed] = useState(false);
   if (failed) {
     return <GeneratedCover game={game} />;
@@ -34,7 +34,7 @@ function RemoteArtwork({ src, game }: { src: string; game: Game }) {
       className="cover__img"
       src={src}
       alt=""
-      loading="lazy"
+      loading={eager ? "eager" : "lazy"}
       decoding="async"
       draggable={false}
       referrerPolicy="no-referrer"
@@ -43,15 +43,22 @@ function RemoteArtwork({ src, game }: { src: string; game: Game }) {
   );
 }
 
-export function GameArtwork({ game, index }: { game: Game; index: number }) {
+/** Full-bleed background art for the selected game (falls back to local cover). */
+export function GameBackdrop({ game }: { game: Game }) {
   const src = resolveArtworkUrl(game.artwork_url);
   return (
-    <div className="game-art">
+    <div className="stage__art" key={src ?? game.game_id}>
+      {src ? <RemoteArtwork key={src} src={src} game={game} eager /> : <GeneratedCover game={game} />}
+    </div>
+  );
+}
+
+/** Square thumbnail cover used in the game rail. */
+export function GameThumb({ game }: { game: Game }) {
+  const src = resolveArtworkUrl(game.artwork_url);
+  return (
+    <div className="game-thumb">
       {src ? <RemoteArtwork key={src} src={src} game={game} /> : <GeneratedCover game={game} />}
-      <span className="game-art__shade" aria-hidden="true" />
-      <span className="game-art__index" aria-hidden="true">
-        {String(index + 1).padStart(2, "0")}
-      </span>
     </div>
   );
 }

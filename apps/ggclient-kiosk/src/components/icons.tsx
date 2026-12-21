@@ -1,12 +1,9 @@
-import { useId } from "react";
 
 interface IconProps {
   className?: string;
 }
 
 export function BrandMark({ className }: IconProps) {
-  const rawId = useId();
-  const gradientId = `brand-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   return (
     <svg
       className={className}
@@ -15,14 +12,7 @@ export function BrandMark({ className }: IconProps) {
       aria-label="GGDesk"
       focusable="false"
     >
-      <defs>
-        <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#fc4f4d" />
-          <stop offset="0.55" stopColor="#ea363a" />
-          <stop offset="1" stopColor="#c11a24" />
-        </linearGradient>
-      </defs>
-      <rect width="64" height="64" rx="17" fill={`url(#${gradientId})`} />
+      <rect width="64" height="64" rx="17" fill="#f2f2f3" />
       <rect
         x="0.75"
         y="0.75"
@@ -30,11 +20,11 @@ export function BrandMark({ className }: IconProps) {
         height="62.5"
         rx="16.25"
         fill="none"
-        stroke="rgba(255,255,255,0.22)"
+        stroke="rgba(13,14,15,0.16)"
         strokeWidth="1.5"
       />
-      <circle cx="32" cy="32" r="16.5" fill="none" stroke="rgba(255,255,255,0.92)" strokeWidth="3.5" />
-      <path d="M27.5 22.5 42 32 27.5 41.5Z" fill="#ffffff" />
+      <circle cx="32" cy="32" r="16.5" fill="none" stroke="rgba(13,14,15,0.9)" strokeWidth="3.5" />
+      <path d="M27.5 22.5 42 32 27.5 41.5Z" fill="#0d0e0f" />
     </svg>
   );
 }

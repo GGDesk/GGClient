@@ -3,15 +3,16 @@ import type { AgentStatus, CommandError, Customer, Game, KioskBackend } from "..
 import { describeLaunchError, isSessionExpired, toCommandError } from "../lib/errors";
 import { firstName, greetingForNow, initials, normalizeCustomer, walletDisplay } from "../lib/format";
 import { Brand } from "./Brand";
-import { GameCard, isLaunchable } from "./GameCard";
-import { GameGridEmpty, GameGridError, GameGridSkeleton } from "./GameStates";
-import { StatusPill } from "./StatusPill";
+import { GameBackdrop, GameThumb } from "./GameArtwork";
+import { StageNotice, StageSkeleton } from "./GameStates";
+import { StatusPill, healthCopy } from "./StatusPill";
 import { Toast, type ToastData } from "./Toast";
 import {
-  BrandMark,
   ClockIcon,
+  GamepadIcon,
   LogOutIcon,
   MonitorIcon,
+  PlayIcon,
   RefreshIcon,
   WifiOffIcon,
 } from "./icons";
@@ -21,6 +22,23 @@ interface Loadable<T> {
   data: T | null;
   loading: boolean;
   error: CommandError | null;
+}
+
+function gameKey(game: Game): string {
+  return `${game.game_id}:${game.installation_id}`;
+}
+
+function isLaunchable(game: Game): boolean {
+  if (!game.enabled) return false;
+  if (game.health === "missing" || game.health === "invalid_path") return false;
+  return true;
+}
+
+function disabledReason(game: Game): string | undefined {
+  if (!game.enabled) return "This game is turned off on this station. Ask staff for help.";
+  if (game.health === "missing") return "This game isn't installed yet. Ask staff for help.";
+  if (game.health === "invalid_path") return "This game's installation needs attention. Ask staff for help.";
+  return undefined;
 }
 
 function describeLibraryError(error: CommandError): { message: string; detail: string } {
@@ -66,6 +84,7 @@ export function HomeScreen({
 }: HomeScreenProps) {
   const [agent, setAgent] = useState<Loadable<AgentStatus>>({ data: null, loading: true, error: null });
   const [games, setGames] = useState<Loadable<Game[]>>({ data: null, loading: true, error: null });
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
@@ -144,15 +163,9 @@ export function HomeScreen({
   }, [backend, onCustomerUpdate, onSessionExpired]);
 
   const handleRetryAll = useCallback(() => {
-    const retryAgent = Boolean(agent.error) || !games.error;
-    const retryGames = Boolean(games.error) || !agent.error;
-    if (retryAgent) void loadAgentStatus();
-    if (retryGames) void loadGames();
-    if (!retryAgent && !retryGames) {
-      void loadAgentStatus();
-      void loadGames();
-    }
-  }, [agent.error, games.error, loadAgentStatus, loadGames]);
+    void loadAgentStatus();
+    void loadGames();
+  }, [loadAgentStatus, loadGames]);
 
   const handleRetryGames = useCallback(() => {
     void loadGames();
@@ -164,7 +177,7 @@ export function HomeScreen({
   const handleLaunch = useCallback(
     async (game: Game) => {
       if (launchingKey !== null || !isLaunchable(game)) return;
-      const key = `${game.game_id}:${game.installation_id}`;
+      const key = gameKey(game);
       setLaunchingKey(key);
       try {
         await backend.launch_game({ game_id: game.game_id, installation_id: game.installation_id });
@@ -218,115 +231,103 @@ export function HomeScreen({
   const greeting = greetingForNow();
   const avatar = initials(customer.full_name);
 
-  let heroLead = "Your wallet is loaded. Pick a game below to get started.";
+  const gameList = games.data ?? [];
+  const selectedGame = gameList.find((game) => gameKey(game) === selectedKey) ?? gameList[0] ?? null;
+  const selectedIndex = selectedGame ? gameList.indexOf(selectedGame) : -1;
+  const selectedLaunching = selectedGame !== null && launchingKey === gameKey(selectedGame);
+  const showShowcase = !games.loading && !agentUnreachable && !games.error && selectedGame !== null;
+
+  let sessionLead = "Checking this station and loading your games…";
   if (statusLoading) {
-    heroLead = "Checking this station and loading your games…";
+    sessionLead = "Checking this station and loading your games…";
   } else if (stationStatus?.status === "available") {
-    heroLead = "Your time is loaded and this station is ready. Pick a game below to jump in.";
+    sessionLead = "Your time is loaded and this station is ready.";
   } else if (stationStatus?.status === "occupied") {
-    heroLead = "You're signed in. This station is marked occupied — ask staff if a game won't start.";
+    sessionLead = "You're signed in. This station is marked occupied. Ask staff if a game won't start.";
   } else if (stationStatus?.status === "maintenance") {
-    heroLead = "You're signed in. This station is under maintenance, so games may not launch right now.";
+    sessionLead = "This station is under maintenance, so games may not launch right now.";
   } else if (stationStatus?.status === "offline" || stationStatus?.status === "unknown") {
-    heroLead = "You're signed in, but this station looks offline. Ask staff for help.";
+    sessionLead = "This station looks offline. Ask staff for help.";
   }
 
-  const gameCount = games.data?.length ?? 0;
+  const gameCount = gameList.length;
   const libraryMeta = games.loading
     ? "Checking library…"
     : games.error
       ? "Library unavailable"
-      : `${gameCount} ${gameCount === 1 ? "game" : "games"} on this station`;
+      : `${gameCount} ${gameCount === 1 ? "game" : "games"}`;
 
   const libraryErrorCopy = games.error && !agentUnreachable ? describeLibraryError(games.error) : null;
+  const selectedDescription = selectedGame
+    ? selectedGame.description.trim() || "Ready to play on this station."
+    : "";
+  const selectedBadge = selectedGame ? healthCopy(selectedGame.enabled, selectedGame.health) : null;
+  const selectedReason = selectedGame ? disabledReason(selectedGame) : undefined;
 
   return (
     <div className="kiosk">
-      <header className="topbar">
-        <div className="topbar__left">
-          <Brand />
-          <span className="topbar__divider" aria-hidden="true" />
-          <div className="station" aria-label="Station">
-            <span className="station__icon" aria-hidden="true">
-              <MonitorIcon />
-            </span>
-            <span className="station__name" title={stationName}>
-              {stationName}
-            </span>
-            <StatusPill status={stationStatus} loading={statusLoading} />
-          </div>
-        </div>
+      <div className="stage">
+        {showShowcase && selectedGame ? (
+          <>
+            <GameBackdrop game={selectedGame} />
+            <div className="stage__scrim" aria-hidden="true" />
+          </>
+        ) : null}
 
-        <div className="topbar__right">
-          <div
-            className={`wallet wallet--${wallet.tone}`}
-            role="group"
-            aria-label={`${wallet.label}: ${wallet.value}`}
-          >
-            <span className="wallet__icon" aria-hidden="true">
-              <ClockIcon />
-            </span>
-            <span className="wallet__copy">
-              <span className="wallet__label">{wallet.label}</span>
-              <span className="wallet__value">{wallet.value}</span>
-            </span>
+        <header className="topbar">
+          <div className="topbar__left">
+            <Brand />
+            <div className="station" aria-label="Station">
+              <span className="station__icon" aria-hidden="true">
+                <MonitorIcon />
+              </span>
+              <span className="station__name" title={stationName}>
+                {stationName}
+              </span>
+              <StatusPill status={stationStatus} loading={statusLoading} />
+            </div>
           </div>
 
-          <div className="customer" title={customer.full_name}>
-            <span className="customer__avatar" aria-hidden="true">
-              {avatar}
-            </span>
-            <span className="customer__name">{first}</span>
+          <div className="topbar__right">
+            <div
+              className={`wallet wallet--${wallet.tone}`}
+              role="group"
+              aria-label={`${wallet.label}: ${wallet.value}`}
+            >
+              <span className="wallet__icon" aria-hidden="true">
+                <ClockIcon />
+              </span>
+              <span className="wallet__copy">
+                <span className="wallet__label">{wallet.label}</span>
+                <span className="wallet__value">{wallet.value}</span>
+              </span>
+            </div>
+
+            <div className="customer" title={customer.full_name}>
+              <span className="customer__avatar" aria-hidden="true">
+                {avatar}
+              </span>
+              <span className="customer__name">{first}</span>
+            </div>
+
+            <button
+              type="button"
+              className="logout-button"
+              onClick={handleLogout}
+              disabled={loggingOut}
+              aria-busy={loggingOut}
+            >
+              {loggingOut ? (
+                <Spinner className="logout-button__spinner" />
+              ) : (
+                <LogOutIcon className="logout-button__icon" />
+              )}
+              <span>{loggingOut ? "Signing out…" : "Logout"}</span>
+            </button>
           </div>
+        </header>
 
-          <button
-            type="button"
-            className="logout-button"
-            onClick={handleLogout}
-            disabled={loggingOut}
-            aria-busy={loggingOut}
-          >
-            {loggingOut ? (
-              <Spinner className="logout-button__spinner" />
-            ) : (
-              <LogOutIcon className="logout-button__icon" />
-            )}
-            <span>{loggingOut ? "Signing out…" : "Logout"}</span>
-          </button>
-        </div>
-      </header>
-
-      <main className="kiosk__main">
-        <section className="hero-band" aria-labelledby="hero-title">
-          <div className="hero-band__copy">
-            <p className="hero-band__eyebrow">
-              <span className="hero-band__dot" aria-hidden="true" />
-              Your session
-            </p>
-            <h1 id="hero-title" className="hero-band__title">
-              {greeting}, {first}
-              <span className="hero-band__period">.</span>
-            </h1>
-            <p className="hero-band__lead">{heroLead}</p>
-          </div>
-
-          <div className="hero-band__art" aria-hidden="true">
-            <span className="hero-band__dots" />
-            <span className="hero-band__ring hero-band__ring--a" />
-            <span className="hero-band__ring hero-band__ring--b" />
-            <span className="hero-band__ring hero-band__ring--c" />
-            <span className="hero-band__stripe" />
-            <span className="hero-band__tile">
-              <BrandMark className="hero-band__tile-mark" />
-            </span>
-            <span className="hero-band__chip">
-              <span className="hero-band__chip-dot" />
-              GGDesk Kiosk
-            </span>
-          </div>
-        </section>
-
-        {agentUnreachable ? (
+        {agentUnreachable && !games.loading ? (
           <div className="agent-banner" role="alert">
             <span className="agent-banner__icon" aria-hidden="true">
               <WifiOffIcon />
@@ -340,72 +341,140 @@ export function HomeScreen({
             </div>
             <button
               type="button"
-              className="retry-button retry-button--banner"
+              className="ghost-button ghost-button--banner"
               onClick={handleRetryAll}
               disabled={anyRetrying}
               aria-busy={anyRetrying}
             >
-              <RefreshIcon className="retry-button__icon" />
+              <RefreshIcon className="ghost-button__icon" />
               <span>{anyRetrying ? "Checking…" : "Retry"}</span>
             </button>
           </div>
         ) : null}
 
-        <section className="library" aria-labelledby="library-title">
-          <div className="library__head">
-            <div className="library__heading">
-              <h2 id="library-title" className="library__title">
-                Choose your game
-              </h2>
-              <span className="library__rule" aria-hidden="true" />
-            </div>
-            <span className="library__meta">{libraryMeta}</span>
-          </div>
-
+        <main className={`kiosk__main${showShowcase ? " kiosk__main--showcase" : ""}`}>
           {games.loading ? (
-            <GameGridSkeleton />
+            <StageSkeleton />
           ) : agentUnreachable ? (
-            <div className="library-state library-state--quiet" role="status">
-              <div className="library-state__icon" aria-hidden="true">
-                <WifiOffIcon />
-              </div>
-              <div className="library-state__copy">
-                <p className="library-state__title">Game library is unavailable while the station agent is offline.</p>
-                <p className="library-state__detail">
-                  Use Retry above once the agent is running, or ask staff for help.
-                </p>
-              </div>
-            </div>
+            <StageNotice
+              tone="warn"
+              icon={<WifiOffIcon />}
+              title="Game library is unavailable while the station agent is offline."
+              detail="Use Retry above once the agent is running, or ask staff for help."
+            />
           ) : libraryErrorCopy ? (
-            <GameGridError
-              message={libraryErrorCopy.message}
+            <StageNotice
+              tone="warn"
+              icon={<WifiOffIcon />}
+              title={libraryErrorCopy.message}
               detail={libraryErrorCopy.detail}
               onRetry={handleRetryGames}
               retrying={games.loading}
             />
-          ) : games.data && games.data.length > 0 ? (
-            <div className="game-grid">
-              {games.data.map((game, index) => {
-                const key = `${game.game_id}:${game.installation_id}`;
-                return (
-                  <GameCard
-                    key={key}
-                    game={game}
-                    index={index}
-                    launching={launchingKey === key}
-                    locked={launchingKey !== null}
-                    onLaunch={handleLaunch}
-                  />
-                );
-              })}
-            </div>
-          ) : (
-            <GameGridEmpty />
-          )}
-        </section>
-      </main>
+          ) : selectedGame ? (
+            <>
+              <section className="showcase" aria-labelledby="showcase-title">
+                <div className="showcase__pills">
+                  <span className="showcase__kicker">
+                    <span className="showcase__kicker-dot" aria-hidden="true" />
+                    {greeting}, {first}
+                  </span>
+                  {selectedBadge ? (
+                    <span className={`showcase__badge showcase__badge--${selectedBadge.tone}`}>
+                      {selectedBadge.label}
+                    </span>
+                  ) : null}
+                </div>
 
-      <Toast toast={toast} onDismiss={dismissToast} />
+                <h1 id="showcase-title" className="showcase__title">
+                  {selectedGame.name}
+                </h1>
+                <p className="showcase__desc">{selectedDescription}</p>
+                <p className="showcase__lead">{selectedReason ?? sessionLead}</p>
+
+                <div className="showcase__actions">
+                  <button
+                    type="button"
+                    className="play-button play-button--hero"
+                    onClick={() => handleLaunch(selectedGame)}
+                    disabled={!isLaunchable(selectedGame) || launchingKey !== null}
+                    aria-busy={selectedLaunching}
+                    aria-label={selectedLaunching ? `Launching ${selectedGame.name}` : `Play ${selectedGame.name}`}
+                    title={selectedReason ?? `Launch ${selectedGame.name}`}
+                  >
+                    {selectedLaunching ? (
+                      <Spinner className="play-button__spinner" />
+                    ) : (
+                      <span className="play-button__glyph" aria-hidden="true">
+                        <PlayIcon />
+                      </span>
+                    )}
+                    <span>{selectedLaunching ? "Launching…" : "Play"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    onClick={handleRetryGames}
+                    disabled={games.loading || launchingKey !== null}
+                    aria-busy={games.loading}
+                  >
+                    <RefreshIcon className="ghost-button__icon" />
+                    <span>{games.loading ? "Refreshing…" : "Refresh games"}</span>
+                  </button>
+                </div>
+
+                <p className="showcase__count">
+                  Game {selectedIndex + 1} of {gameCount} on this station
+                </p>
+              </section>
+
+              <aside className="game-rail" aria-label="Games on this station">
+                <div className="game-rail__head">
+                  <h2 className="game-rail__title">Choose your game</h2>
+                  <span className="game-rail__meta">{libraryMeta}</span>
+                </div>
+                <ul className="game-rail__list">
+                  {gameList.map((game) => {
+                    const key = gameKey(game);
+                    const badge = healthCopy(game.enabled, game.health);
+                    const active = key === gameKey(selectedGame);
+                    const launching = launchingKey === key;
+                    return (
+                      <li key={key}>
+                        <button
+                          type="button"
+                          className={`rail-card${active ? " rail-card--active" : ""}${!isLaunchable(game) ? " rail-card--unavailable" : ""}`}
+                          onClick={() => setSelectedKey(key)}
+                          aria-pressed={active}
+                          disabled={launchingKey !== null && !launching}
+                          title={disabledReason(game) ?? `Show ${game.name}`}
+                        >
+                          <GameThumb game={game} />
+                          <span className="rail-card__copy">
+                            <span className="rail-card__tag">
+                              {launching ? "Launching…" : badge.label}
+                            </span>
+                            <span className="rail-card__name">{game.name}</span>
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </aside>
+            </>
+          ) : (
+            <StageNotice
+              icon={<GamepadIcon />}
+              title="No games assigned to this station yet. Ask staff."
+              detail="Once staff add games to this PC, they'll show up here."
+            />
+          )}
+        </main>
+
+        <Toast toast={toast} onDismiss={dismissToast} />
+      </div>
     </div>
   );
 }

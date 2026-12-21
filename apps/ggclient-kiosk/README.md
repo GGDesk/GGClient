@@ -4,11 +4,11 @@ Customer-facing kiosk app for GGDesk station PCs: customer sign-in, wallet time,
 
 ## Stack
 
-- **Frontend:** React 19, strict TypeScript, Vite 6, Tailwind CSS 4 (`@import "tailwindcss"` for preflight only; the visual system is original CSS in `src/styles/`, using the GGDesk Panel dark palette: neutral ink surfaces, GGDesk red primary actions, green success, amber warning and blue info).
+- **Frontend:** React 19, strict TypeScript, Vite 6, Tailwind CSS 4 (`@import "tailwindcss"` for preflight only; the visual system is original CSS in `src/styles/`, using the GGDesk Panel dark palette: neutral ink surfaces and white primary actions, with green success, amber warning and blue info; red is reserved for error and alert states only. The home screen is a full-bleed selected-game hero with a translucent right-side game rail and floating dark pills.
 - **Shell:** Tauri 2 (Rust) in `src-tauri/`, with its own `[workspace]` table.
 - **Local agent IPC:** path dependency on `../../../crates/ggclient-ipc` (`WindowsPipeClient` on Windows, `UnixIpcClient` on Unix).
 - **Font:** self-hosted Inter Tight variable font copied from `Landing/assets/fonts/` (`src/assets/fonts/inter-tight-latin-var.woff2` + `OFL.txt`, SIL OFL 1.1).
-- **Preview transport:** dependency-free in-memory mock when running in a plain browser. No Electron, .NET, remote scripts or remote fonts. Preview game cards use real Steam CDN game banners (`https:` images); if one fails to load the card falls back to a local CSS gradient/monogram cover.
+- **Preview transport:** dependency-free in-memory mock when running in a plain browser. No Electron, .NET, remote scripts or remote fonts. Preview game heroes and rail thumbnails use real Steam CDN game banners (`https:` images); if one fails to load it falls back to a local CSS gradient/monogram cover.
 
 ## Commands
 
@@ -100,7 +100,7 @@ When `window.__TAURI_INTERNALS__` is absent (plain browser), `src/lib/backend.ts
 
 - The browser starts at **Login**. Any non-empty username/email and non-empty password sign in.
 - A subtle hint and an **Open sample station** link appear on Login only outside Tauri. Inside Tauri `?preview=home` is ignored and the app always starts at Login.
-- `/?preview=home` boots to the seeded session: customer **Alex Morgan**, wallet `2h 47m`, station **GGDesk · Station 04** (`available`), and six installed games: Counter-Strike 2, EA SPORTS FC 25, Apex Legends, Grand Theft Auto V, Rust and Rainbow Six Siege. Each preview game carries a real Steam CDN banner (`https://cdn.cloudflare.steamstatic.com/steam/apps/<id>/library_hero.jpg`); if the network or image host is unreachable the card falls back to the local CSS gradient/monogram cover. Production `artwork_url` values come from the API, not from this seed list.
+- `/?preview=home` boots to the seeded session: customer **Alex Morgan**, wallet `2h 47m`, station **GGDesk · Station 04** (`available`), and six installed games: Counter-Strike 2, EA SPORTS FC 25, Apex Legends, Grand Theft Auto V, Rust and Rainbow Six Siege. Each preview game carries a real Steam CDN banner (`https://cdn.cloudflare.steamstatic.com/steam/apps/<id>/library_hero.jpg`); if the network or image host is unreachable the hero and thumbnail fall back to the local CSS gradient/monogram cover. Production `artwork_url` values come from the API, not from this seed list.
 - In preview, **Play** resolves after a short “Launching…” state with a toast: “Preview: launch is handled by the Agent on Windows.”
 - Loading skeletons, the station-status checking pill, launch spinner, error/toast states, logout and session expiry are implemented in both transports. No preview footnote or debug chrome is rendered on the main screen.
 
@@ -111,7 +111,7 @@ Performed locally on Linux on 2026-12-21:
 - `pnpm install` — resolved 259 packages, added 190, generated `pnpm-lock.yaml` (pnpm 9.15.9, Node 22.12.0).
 - `pnpm typecheck`, `pnpm lint`, `pnpm build` — all passed with no TypeScript or ESLint errors; build transformed 45 modules and emitted `dist/index.html`, local WOFF2, CSS and JS.
 - `pnpm preview --host 127.0.0.1 --port 4174` — `/` and `/?preview=home` both returned HTTP 200.
-- Headless Chromium smoke — login validation, show/hide password, sign-in loading state, skeleton → seeded home, preview Play toast, toast dismissal, logout back to Login, and `?preview=home` boot screen → home. At 1280×715 (home: 3 columns × 2 rows, grid bottom 688, vertical scroll height 715; login card bottom 623) there was no overflow. At 1440×900 (tested in an exact-size same-origin iframe: home grid bottom 744, login card bottom 716) there was no overflow. Local “Inter Tight” loaded.
+- Headless Chromium smoke — login validation, show/hide password, sign-in loading state, skeleton → seeded home, preview Play toast, toast dismissal, logout back to Login, and `?preview=home` boot screen → home. At 1280×715 the home showcase fills the viewport with no vertical scroll and the rail stays inside the stage; the login card bottom sits at 623. Earlier grid-layout checks at 1440×900 also had no overflow. Local “Inter Tight” loaded.
 - `cargo metadata --no-deps` — manifest resolved, including the path dependency `../../../crates/ggclient-ipc`.
 - Native Linux `cargo check` — **failed** before compiling this crate because the host has no `pkg-config`/glib development libraries (`glib-sys` build script: “The pkg-config command could not be found”). No Linux/WebKit runtime was tested.
 - Cross-target static check `cargo check --target x86_64-pc-windows-gnu` — **passed** (Tauri 2.13.1, ggclient-ipc 0.2.0) only after pointing `RC` at a static-check-only `windres` stand-in, because the real `x86_64-w64-mingw32-windres` resource compiler is not installed here. This type-checks the Rust shell, `#[tauri::command]` macros, config, capabilities and the Windows IPC branch, but it does not compile Windows resources, link a binary or prove runtime behaviour.
@@ -122,5 +122,5 @@ Not verified / still open:
 - Real API login/refresh end to end against the live API, including token expiry over time.
 - Real agent IPC end to end over the Windows named pipe and Unix socket, including `list_games` health values and `launch_game` success and typed-error responses. Only transport compilation and the mapped-contract paths are covered statically; the launch feedback copy is covered in preview only for `preview_mode` and by code inspection for the other error codes.
 - Windows service interactive-session launching: the agent starts the approved game detached in the station's interactive session, but that flow has not been exercised from this host.
-- Remote artwork loading under the production CSP, and visual rendering in WebView2/WebKitGTK. Browser verification used headless Chromium.
+- Visual rendering in WebView2/WebKitGTK. Browser verification used headless Chromium, with the real Steam CDN banners loading under the preview CSP; a native Tauri window screenshot is still pending.
 - Automated unit/component/E2E tests are not included; verification was manual smoke testing plus the checks above.

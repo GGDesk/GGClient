@@ -1,4 +1,4 @@
-import type { AgentStatus, PcStatus } from "../lib/types";
+import type { AgentStatus, GameHealth, PcStatus } from "../lib/types";
 
 const STATUS_COPY: Record<PcStatus, { label: string; tone: string }> = {
   available: { label: "Available", tone: "ok" },
@@ -10,6 +10,25 @@ const STATUS_COPY: Record<PcStatus, { label: string; tone: string }> = {
 
 export function statusCopy(status: PcStatus): { label: string; tone: string } {
   return (STATUS_COPY as Record<string, { label: string; tone: string }>)[status] ?? STATUS_COPY.unknown;
+}
+
+export interface HealthInfo {
+  label: string;
+  tone: "ok" | "muted" | "warn" | "danger" | "neutral";
+}
+
+export function healthCopy(enabled: boolean, health: GameHealth | string): HealthInfo {
+  if (!enabled) return { label: "Disabled", tone: "muted" };
+  switch (health) {
+    case "valid":
+      return { label: "Installed", tone: "ok" };
+    case "missing":
+      return { label: "Not installed", tone: "warn" };
+    case "invalid_path":
+      return { label: "Install issue", tone: "danger" };
+    default:
+      return { label: "Not verified", tone: "neutral" };
+  }
 }
 
 export function StatusPill({
@@ -43,35 +62,11 @@ export function StatusPill({
 }
 
 export function HealthPill({ enabled, health }: { enabled: boolean; health: string }) {
-  let label = "Installed";
-  let tone = "ok";
-  if (!enabled) {
-    label = "Disabled";
-    tone = "muted";
-  } else {
-    switch (health) {
-      case "valid":
-        label = "Installed";
-        tone = "ok";
-        break;
-      case "missing":
-        label = "Not installed";
-        tone = "warn";
-        break;
-      case "invalid_path":
-        label = "Install issue";
-        tone = "danger";
-        break;
-      default:
-        label = "Not verified";
-        tone = "neutral";
-        break;
-    }
-  }
+  const info = healthCopy(enabled, health);
   return (
-    <span className={`health-pill health-pill--${tone}`}>
+    <span className={`health-pill health-pill--${info.tone}`}>
       <span className="health-pill__dot" aria-hidden="true" />
-      {label}
+      {info.label}
     </span>
   );
 }

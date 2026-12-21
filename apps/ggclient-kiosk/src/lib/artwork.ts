@@ -124,7 +124,7 @@ const KNOWN_THEMES: KnownTheme[] = [
 ];
 
 const FALLBACK_THEMES: Omit<KnownTheme, "pattern" | "monogram">[] = [
-  { from: "#fc4f4d", via: "#ea363a", to: "#3a0c0e", glow: "rgba(252, 79, 77, 0.85)" },
+  { from: "#8fb8ff", via: "#3f6fd8", to: "#101c33", glow: "rgba(160, 200, 255, 0.8)" },
   { from: "#a798f6", via: "#6c5bd4", to: "#1e1838", glow: "rgba(167, 152, 246, 0.8)" },
   { from: "#f6c77c", via: "#e9ae57", to: "#33230d", glow: "rgba(246, 199, 124, 0.8)" },
   { from: "#96d4f2", via: "#55b3e5", to: "#0d2633", glow: "rgba(150, 212, 242, 0.8)" },
