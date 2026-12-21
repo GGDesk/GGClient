@@ -41,7 +41,7 @@ flowchart LR
 | Agent core | Portable crates with no Windows-only types in their APIs | Heartbeat, sync, command handling, storage logic compiled and unit-tested on this Linux host; Windows-only code isolated in a platform crate behind traits and `cfg(windows)` |
 | API client | `reqwest` (rustls) + `serde`/`serde_json`, typed structs | Exact match to audited API contracts (`API_AUDIT.md`); typed error mapping for the `{error:{code,message}}` envelope |
 | Local persistence | **SQLite via `rusqlite`** (bundled), WAL mode, `PRAGMA user_version` migrations | Transactional single-file state; migrations are versioned Rust code applied in a transaction at startup; no external DB service |
-| Credential protection | **Windows DPAPI** (`CryptProtectData`/`CryptUnprotectData` via the `windows` crate) | Token ciphertext at rest bound to the machine with a fixed application entropy; file ACLs limit reads to SYSTEM/Administrators/service account. Plaintext token is never written to disk, logs or SQLite. A non-Windows fallback exists **only** so unit tests can run on Linux (0600 file, feature-gated `dev-secret-file`, loud warning; never the production path) |
+| Credential protection | **Windows DPAPI** (`CryptProtectData`/`CryptUnprotectData` via the `windows` crate), machine scope (`CRYPTPROTECT_LOCAL_MACHINE`) | Token ciphertext at rest protected with machine-scoped DPAPI plus fixed application entropy so the LocalSystem service can decrypt a token written during elevated-admin provisioning; file ACLs limit reads to SYSTEM/Administrators/service account. Any local account that can read the ciphertext and knows the embedded entropy can decrypt it, so the DACL is the access boundary, and off-machine copies cannot be decrypted. Plaintext token is never written to disk, logs or SQLite. A non-Windows fallback exists **only** so unit tests can run on Linux (0600 file, feature-gated `dev-secret-file`, loud warning; never the production path) |
 | IPC | **Windows Named Pipes**, length-framed JSON (see `IPC_CONTRACT.md`) | Authenticated by pipe DACL (SYSTEM, Administrators, designated kiosk SID) **plus** client-process verification (`GetNamedPipeClientProcessId` + executable-path allowlist of the installed kiosk binary). No TCP listener |
 | Logging | `tracing` + `tracing-appender` (rolling JSON-lines file in the state dir; Event Log in service mode later if needed) | Structured, greppable, rotation/size-capped; token values are never logged (only a short non-secret fingerprint) |
 | Config | `agent.toml` (serde TOML) for non-secret settings (API base URL, intervals, log paths) under `ProgramData\GGClient` | Secrets never in TOML |
@@ -81,7 +81,7 @@ ggclient-agent.exe (Windows Service)
 ### 3.2 Enrolment (matches the real API — there is no claim endpoint)
 
 1. Staff create the real PC in Panel and issue a device credential; raw token shown once, handed to the technician.
-2. Technician provisions: `ggclient-agent.exe provision` reads the token from stdin (never argv, never logged), or a one-time protected import file; Agent validates via `GET /device/me`, then stores DPAPI ciphertext + snapshot (pc/tenant/branch/name).
+2. Technician provisions: `ggclient-agent.exe provision` reads the token from stdin (never argv, never logged), or a one-time protected import file; Agent validates via `GET /device/me`, then stores machine-scoped DPAPI ciphertext (`CRYPTPROTECT_LOCAL_MACHINE`, so the LocalSystem service can decrypt it) + snapshot (pc/tenant/branch/name). Existing v0.3.0 user-scoped token blobs require one re-provision with the updated executable; no schema migration is needed.
 3. First heartbeat sets server-side `enrolled_at`. Revoked token → 401 → state `credential_invalid`, long backoff, snapshot retained, re-provisioning required. Agent never fabricates a new identity.
 
 ### 3.3 API sync and commands (Phase 1)
@@ -269,7 +269,7 @@ name from `get_status.workspace_name` (no logo tile or image).
 2. Reserved time is never released while a game the customer can still access is running (stop → confirm exit → end session).
 3. Offline: an already-authorised session may continue only within its locally recorded reserved allowance (Phase 5 design, `LOCAL_STATE.md` §6); no new logins/spending/credits offline; queued events reconcile idempotently using server timestamps.
 4. Customers cannot bypass enforcement by closing the kiosk: the Agent monitors processes independently and holds the session state; kiosk restart reattaches to Agent state (Phase 3/5).
-5. Secrets: device token DPAPI-only at rest; customer and staff passwords never persisted, logged, journaled or audited; the kiosk account password is generated via OS RNG and exists only transiently and as the LSA `DefaultPassword` secret; nothing secret in logs, SQLite plaintext, crash dumps or IPC.
+5. Secrets: device token DPAPI-only at rest (machine-scoped, with the protected state-directory DACL as the access boundary); customer and staff passwords never persisted, logged, journaled or audited; the kiosk account password is generated via OS RNG and exists only transiently and as the LSA `DefaultPassword` secret; nothing secret in logs, SQLite plaintext, crash dumps or IPC.
 6. Every IPC/API command is validated against an allowlist with typed parameters; unknown → rejected/acked-failed, never executed.
 
 ## 6. Repository layout (Cargo workspace)

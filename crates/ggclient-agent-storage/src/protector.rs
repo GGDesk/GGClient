@@ -5,9 +5,11 @@ pub const APP_ENTROPY: &[u8] = b"GGClient.Agent.DeviceToken.v1";
 
 /// Protects and unprotects secret bytes for at-rest storage.
 ///
-/// Production on Windows uses DPAPI (machine-bound, fixed app entropy). The
-/// implementation lives in `ggclient-platform-windows`; the Linux dev fallback
-/// is compiled only for tests or with the `dev-secret-file` feature.
+/// Production on Windows uses machine-scoped DPAPI
+/// (`CRYPTPROTECT_LOCAL_MACHINE`, fixed app entropy) so the LocalSystem
+/// service can decrypt a token written during administrator provisioning.
+/// The implementation lives in `ggclient-platform-windows`; the Linux dev
+/// fallback is compiled only for tests or with the `dev-secret-file` feature.
 pub trait SecretProtector: Send + Sync {
     fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError>;
     fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError>;

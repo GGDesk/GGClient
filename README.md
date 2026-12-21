@@ -222,7 +222,8 @@ state-dir/
 ├── agent.db                  SQLite database (WAL while open; schema v3 with setup / workspace cache + lockdown_state)
 ├── agent.db-wal / -shm       SQLite WAL files while the agent is running
 ├── agent.db.broken-<UTC ts>  Corrupt database moved aside during recovery
-├── device-token.dpapi        Protected token file: DPAPI ciphertext on Windows;
+├── device-token.dpapi        Protected token file: machine-scoped DPAPI ciphertext
+│                             on Windows (CRYPTPROTECT_LOCAL_MACHINE);
 │                             gated dev-secret-file ciphertext on Linux only
 ├── agent.lock                Single-instance lock file (Linux dev only; Windows uses Global\GGClient.Agent)
 ├── agent.sock                Kiosk Unix IPC socket (Linux dev only; mode 0600; removed on clean shutdown)
@@ -288,10 +289,14 @@ Every ACE carries `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`
 (`(OI)(CI)`). `SetNamedSecurityInfoW` propagates the inheritable ACEs to
 existing child objects, and new children inherit when created, so `logs/`,
 `agent.db` and its WAL/SHM files, and `device-token.dpapi` inherit the
-restricted directory DACL. The DPAPI protector (`DpapiProtector`) is
-unchanged: `device-token.dpapi` still contains DPAPI ciphertext, not plaintext
-or a password; the ACL limits which Windows identities can read the
-ciphertext file. Ownership and the SACL are not changed.
+restricted directory DACL. The DPAPI protector (`DpapiProtector`) encrypts
+with machine-scoped DPAPI (`CRYPTPROTECT_LOCAL_MACHINE` plus
+`CRYPTPROTECT_UI_FORBIDDEN` and the fixed `APP_ENTROPY`) so a token provisioned
+by an elevated administrator can be decrypted by the service running as
+LocalSystem (or a dedicated service account); a user-scoped blob cannot.
+`device-token.dpapi` still contains DPAPI ciphertext, never plaintext or a
+password, and the restricted ACL is what limits which Windows identities can
+read the ciphertext file. Ownership and the SACL are not changed.
 
 Failure policy:
 
@@ -356,6 +361,15 @@ icacls "$env:ProgramData\GGClient\device-token.dpapi"
 # No inherited entries remain on the directory; the token file inherits the
 # restricted DACL.
 
+# 3b. Confirm the LocalSystem service decrypted the machine-scoped token:
+#     no WARN "device token unavailable" / "DPAPI CryptUnprotectData failed"
+#     in the newest agent log, and status/kiosk no longer reports
+#     needs_provisioning.
+$log = Get-ChildItem "$env:ProgramData\GGClient\logs" -Filter "agent.*.jsonl" |
+  Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Get-Content $log.FullName -Tail 30
+.\ggclient-agent.exe status
+
 # 4. As an unprivileged standard user (new non-elevated PowerShell/CMD):
 #    attempt to read the token file and list the state directory.
 Get-Content -LiteralPath "$env:ProgramData\GGClient\device-token.dpapi"
@@ -369,6 +383,21 @@ the service as an account without `WRITE_DAC` on an existing directory) must
 fail with `state-directory ACL hardening failed ...`; `provision` exits
 nonzero, Windows `service` mode refuses to start, and in contrast
 `ggclient-agent.exe run` logs the error loudly and continues.
+
+**Upgrading from v0.3.0 (user-scoped token blobs).** Existing
+`device-token.dpapi` files from v0.3.0 were written without
+`CRYPTPROTECT_LOCAL_MACHINE`, so they are tied to the Windows account that ran
+`provision` and the LocalSystem service cannot decrypt them (observed on a
+clean Windows 11 Enterprise VM as `CryptUnprotectData failed: The system
+cannot find the path specified. (0x80070003)`). After replacing the executable,
+re-run `ggclient-agent.exe provision` once from an elevated administrator
+prompt with the same raw device token on stdin, before starting the service:
+that overwrites both `device-token.dpapi` and the `provisioning` row's
+`token_ciphertext` with machine-scoped ciphertext. No SQLite schema migration
+is required and the device does not need a new API credential. A legacy
+user-scoped blob remains decryptable only by the Windows account that created
+it (for example if the service is configured under that account), not by
+LocalSystem.
 
 ## First-run setup, café branding and filtered game library
 
@@ -847,9 +876,17 @@ and the next cycle retries from persisted state.
   absent from the database and token file; logs record only non-secret
   metadata/fingerprints.
 - On Windows the token ciphertext is produced with `CryptProtectData` using
-  fixed application entropy (`APP_ENTROPY`); decryption is machine/user-bound
-  via DPAPI. On Linux only the feature-gated `dev-secret-file` fallback exists
-  (0600 file, startup warning, never enabled for Windows target builds).
+  fixed application entropy (`APP_ENTROPY`) and machine scope
+  (`CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`) so the service
+  running as LocalSystem can decrypt a token provisioned by an elevated
+  administrator. Any account on that machine that can read the ciphertext and
+  supply the embedded entropy can decrypt it, so at-rest access control is the
+  protected state-directory DACL (SYSTEM, Administrators, provisioning/service
+  account); a blob copied to another machine cannot be decrypted.
+  `CryptUnprotectData` reads both machine-scoped and legacy user-scoped blobs
+  (the latter only for the Windows account that created them). On Linux only
+  the feature-gated `dev-secret-file` fallback exists (0600 file, startup
+  warning, never enabled for Windows target builds).
 - On Windows the state directory gets a protected DACL with explicit allow
   ACEs only for LocalSystem, Builtin Administrators and the current process
   token user SID (see [Windows state-directory ACL hardening](#windows-state-directory-acl-hardening));
@@ -952,9 +989,17 @@ The following code is implemented and type-checked for
 **not been executed on a real Windows host** and must be treated as written,
 not verified until a Windows run/CI confirms it:
 
-1. DPAPI `CryptProtectData`/`CryptUnprotectData` round-trip and persistence
-   across restarts on Windows (`DpapiProtector`); Linux tests only verify the
-   explicit unsupported path and the dev fallback protector.
+1. DPAPI `CryptProtectData`/`CryptUnprotectData` round-trip, machine-scope
+   flags, tamper rejection and legacy user-scoped compatibility for the same
+   user are covered by Windows-only unit tests in
+   `ggclient-platform-windows/src/protector.rs`; Linux tests only verify the
+   explicit unsupported path and the dev fallback protector. The
+   cross-account path that matters in production (elevated-admin `provision`,
+   then LocalSystem service decrypt) was broken on a clean Windows 11
+   Enterprise VM on 2026-12-21 (user-scoped blobs, `0x80070003`), fixed to
+   machine-scoped DPAPI, and must be re-verified on a real Windows VM via the
+   provision -> install -> start-service steps above (especially 3b) after
+   this change.
 2. SCM service host: `windows-service` dispatcher, start/stop/shutdown control
    handling, status reporting, `install`/`uninstall` via `sc.exe`, failure
    restart actions, and service-account config/state paths.

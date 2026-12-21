@@ -30,7 +30,7 @@ rows; covered by `v1_database_upgrades_to_v2_preserving_data`).
 | Table | Purpose / key columns |
 |---|---|
 | `meta` | `key` PK, `value` — `installation_id` (random UUID, created once), `agent_version_seen` |
-| `provisioning` | single row: `pc_id`, `tenant_id`, `branch_id`, `pc_name`, `api_base_url`, `token_ciphertext` BLOB (DPAPI), `token_fingerprint` (first 16 hex of SHA-256(token) — diagnostics only, not usable as a credential), `provisioned_at`, `last_validated_at` |
+| `provisioning` | single row: `pc_id`, `tenant_id`, `branch_id`, `pc_name`, `api_base_url`, `token_ciphertext` BLOB (machine-scoped DPAPI), `token_fingerprint` (first 16 hex of SHA-256(token) — diagnostics only, not usable as a credential), `provisioned_at`, `last_validated_at` |
 | `api_state` | single row: `last_heartbeat_request_at`, `last_heartbeat_server_received_at` (from API `received_at` — the trusted clock anchor), `last_status`, `consecutive_failures`, `next_retry_at`, `credential_state` (`ok\|invalid\|unknown`) |
 | `pc_snapshot` | single row: `raw_json` (last `/device/me` pc object), `status`, `active_session_json`, `received_at` |
 | `game_assignments` | PK `(pc_id, game_id)`: `installation_id` (stable local id per pc+game, generated on first sight), `name`, `artwork_url`, `description`, `enabled`, `exe_path`, `launch_args`, `working_dir`, `is_installed_server`, plus Agent-observed `health_status` (`unknown\|valid\|missing\|invalid`) and `health_checked_at` (filled Phase 2; `unknown` in Phase 1) |
@@ -119,6 +119,7 @@ Startup order: acquire single-instance mutex → open DB (WAL recovery automatic
 | Power loss / kill mid-write | SQLite WAL replays or rolls back the partial transaction; counters re-derive from server on next sync |
 | DB file corrupt/unreadable | Move file to `agent.db.broken-<timestamp>`, start fresh, re-provision from stored DPAPI token (token file is separate: `device-token.dpapi` beside the DB), full re-sync from `/device/me`. Never guess state |
 | Token file missing/corrupt, DB fine | State `needs_provisioning`; heartbeat loop idles; keep snapshot; technician re-provisions |
+| Legacy v0.3.0 user-scoped `device-token.dpapi` after upgrade | LocalSystem service cannot decrypt it (`DPAPI CryptUnprotectData failed`, state stays `needs_provisioning`); re-run `provision` as elevated administrator with the same raw device token to overwrite the token file and provisioning row with machine-scoped ciphertext. If the service runs under the same Windows account that provisioned, the legacy user-scoped blob still decrypts. No schema migration |
 | 401 from API (revoked token) | `credential_invalid`: stop retrying hot, backoff to 5 min, error log + journal, UI status via IPC `ping`. Snapshot and assignments retained for diagnosis |
 | Clock changed/skewed | Server `received_at` anchors are authoritative; elapsed-time math uses (server_anchor, monotonic elapsed) pairs, never wall-clock differences alone |
 | Two agents started | Second instance exits immediately (mutex); journal the failed start |
