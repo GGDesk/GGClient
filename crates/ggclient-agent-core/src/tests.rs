@@ -10,7 +10,7 @@ use ggclient_api::{
     AckRequest, ApiError, DeviceApi, DeviceCommand, DeviceMeResponse, GameAssignment,
     HeartbeatRequest, HeartbeatResponse, PcSnapshot,
 };
-use ggclient_ipc::{dispatch_request, IpcHandler, Request, ShutdownController};
+use ggclient_ipc::{dispatch_request, IpcHandler, LaunchGameParams, Request, ShutdownController};
 use ggclient_updater::{ServiceRestarter, UpdateClient, UpdateSource};
 use serde_json::json;
 use tempfile::tempdir;
@@ -31,6 +31,9 @@ use crate::config::{
 use crate::error::CoreError;
 use crate::heartbeat::{AttemptOutcome, HeartbeatConfig, HeartbeatMachine, MAX_RETRY_AFTER};
 use crate::instance::{DevFileInstanceGuard, InstanceGuard};
+#[cfg(unix)]
+use crate::launch::SystemLauncher;
+use crate::launch::{GameLauncher, LaunchError, LaunchReceipt, LaunchSpec};
 use crate::status::AgentIpcHandler;
 use crate::time::{iso, Clock, FixedJitter, Jitter, RuntimeStatus};
 use crate::{lock_store, SharedStore};
@@ -83,6 +86,44 @@ impl Clock for FakeClock {
 
     fn mono_ms(&self) -> u64 {
         self.mono_ms.load(Ordering::SeqCst)
+    }
+}
+
+struct RecordingLauncher {
+    calls: Mutex<Vec<LaunchSpec>>,
+    fail_kind: Mutex<Option<String>>,
+}
+
+impl RecordingLauncher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            fail_kind: Mutex::new(None),
+        })
+    }
+
+    fn failing(kind: &str) -> Arc<Self> {
+        let launcher = Self::new();
+        *launcher.fail_kind.lock().unwrap() = Some(kind.to_string());
+        launcher
+    }
+
+    fn calls(&self) -> Vec<LaunchSpec> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl GameLauncher for RecordingLauncher {
+    fn launch(&self, spec: &LaunchSpec) -> Result<LaunchReceipt, LaunchError> {
+        self.calls.lock().unwrap().push(spec.clone());
+        if let Some(kind) = self.fail_kind.lock().unwrap().clone() {
+            return Err(LaunchError::Spawn { kind });
+        }
+        Ok(LaunchReceipt { pid: Some(4242) })
     }
 }
 
@@ -1351,6 +1392,705 @@ async fn ipc_list_games_caps_at_200_after_sorting() {
     assert_eq!(games.first().unwrap()["name"], "Game 000");
     assert_eq!(games.last().unwrap()["name"], "Game 199");
     assert!(!result.to_string().contains("Game 200"));
+}
+
+// ---------------------------------------------------------------------------
+// launch_game IPC + launcher safety
+// ---------------------------------------------------------------------------
+
+fn launch_request(
+    handler: &AgentIpcHandler,
+    id: &str,
+    game_id: &str,
+    installation_id: &str,
+) -> ggclient_ipc::Response {
+    dispatch_request(
+        handler,
+        Request {
+            id: id.into(),
+            method: "launch_game".into(),
+            params: json!({
+                "game_id": game_id,
+                "installation_id": installation_id
+            }),
+        },
+    )
+}
+
+fn launch_test_handler(
+    store: &SharedStore,
+    protector: &Arc<dyn SecretProtector>,
+    status: &Arc<RuntimeStatus>,
+    config: &Arc<Config>,
+    clock: &Arc<dyn Clock>,
+    launcher: Arc<RecordingLauncher>,
+) -> AgentIpcHandler {
+    let launcher: Arc<dyn GameLauncher> = launcher;
+    AgentIpcHandler::new(
+        Arc::clone(store),
+        Arc::clone(protector),
+        Arc::clone(status),
+        Arc::clone(config),
+        Arc::clone(clock),
+    )
+    .with_launcher(launcher)
+}
+
+fn launch_game_input(
+    game_id: &str,
+    exe_path: Option<String>,
+    launch_args: Option<&str>,
+    working_dir: Option<String>,
+    enabled: bool,
+) -> ggclient_agent_storage::GameAssignmentInput {
+    ggclient_agent_storage::GameAssignmentInput {
+        pc_id: PC_ID.into(),
+        game_id: game_id.into(),
+        name: format!("Game {game_id}"),
+        artwork_url: None,
+        description: None,
+        enabled,
+        exe_path,
+        launch_args: launch_args.map(ToString::to_string),
+        working_dir,
+        is_installed: true,
+    }
+}
+
+fn seed_launch_assignments(
+    store: &SharedStore,
+    games: Vec<ggclient_agent_storage::GameAssignmentInput>,
+) -> Vec<ggclient_agent_storage::GameAssignmentRecord> {
+    let mut guard = lock_store(store);
+    guard
+        .apply_sync(
+            PC_ID,
+            &json!({"id": PC_ID}).to_string(),
+            Some("available"),
+            None,
+            &iso(fixed_now()),
+            &games,
+            &[],
+        )
+        .unwrap();
+    guard.game_assignments(PC_ID).unwrap()
+}
+
+fn installation_id_for(
+    records: &[ggclient_agent_storage::GameAssignmentRecord],
+    game_id: &str,
+) -> String {
+    records
+        .iter()
+        .find(|record| record.game_id == game_id)
+        .unwrap()
+        .installation_id
+        .clone()
+}
+
+#[test]
+fn ipc_launch_game_unprovisioned_and_malformed_params_never_call_launcher() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = Arc::new(test_config(dir.path()));
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let status = Arc::new(RuntimeStatus::new());
+    let launcher = RecordingLauncher::new();
+    let handler = launch_test_handler(
+        &store,
+        &protector,
+        &status,
+        &config,
+        &clock,
+        Arc::clone(&launcher),
+    );
+
+    let err = handler
+        .launch_game(&LaunchGameParams {
+            game_id: GAME_1.into(),
+            installation_id: "66666666-6666-4666-8666-000000000001".into(),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "agent_not_ready");
+    assert_eq!(err.message, "PC is not provisioned");
+
+    let resp = launch_request(
+        &handler,
+        "unprovisioned",
+        GAME_1,
+        "66666666-6666-4666-8666-000000000001",
+    );
+    assert!(!resp.ok);
+    assert_eq!(resp.error.unwrap().code, "agent_not_ready");
+
+    let malformed = [
+        json!({}),
+        json!({"game_id": GAME_1}),
+        json!({
+            "game_id": GAME_1,
+            "installation_id": "66666666-6666-4666-8666-000000000001",
+            "exe_path": "C:\\Games\\game.exe"
+        }),
+        json!({"game_id": GAME_1, "installation_id": 42}),
+        json!({"game_id": "", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+        json!({"game_id": GAME_1, "installation_id": ""}),
+        json!({"game_id": "../x", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+        json!({"game_id": "bad id", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+    ];
+    for params in malformed {
+        let resp = dispatch_request(
+            &handler,
+            Request {
+                id: "malformed".into(),
+                method: "launch_game".into(),
+                params,
+            },
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "invalid_request");
+    }
+    assert_eq!(launcher.call_count(), 0);
+}
+
+#[tokio::test]
+async fn ipc_launch_game_success_updates_health_journals_and_redacts() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = Arc::new(test_config(dir.path()));
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let status = Arc::new(RuntimeStatus::new());
+    provision_empty_cache_for_list_games_tests(&store, &config, &protector, &clock).await;
+
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe = bin_dir.join("game.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+    let workdir = dir.path().join("data dir");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let exe_str = exe.to_string_lossy().into_owned();
+    let workdir_str = workdir.to_string_lossy().into_owned();
+    let launch_args = "--fullscreen --name=\"two words\" 'third arg'";
+
+    let records = seed_launch_assignments(
+        &store,
+        vec![launch_game_input(
+            GAME_1,
+            Some(exe_str.clone()),
+            Some(launch_args),
+            Some(workdir_str.clone()),
+            true,
+        )],
+    );
+    let installation_id = installation_id_for(&records, GAME_1);
+
+    let launcher = RecordingLauncher::new();
+    let handler = launch_test_handler(
+        &store,
+        &protector,
+        &status,
+        &config,
+        &clock,
+        Arc::clone(&launcher),
+    );
+    let resp = launch_request(&handler, "launch-ok", GAME_1, &installation_id);
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    let result = resp.result.unwrap();
+    assert_eq!(result, json!({"launched": true, "game_id": GAME_1}));
+    let mut keys: Vec<&str> = result
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["game_id", "launched"]);
+
+    let serialized = serde_json::to_string(&result).unwrap();
+    let state_dir = dir.path().to_string_lossy().into_owned();
+    for needle in [
+        "exe_path",
+        "launch_args",
+        "working_dir",
+        "game.exe",
+        "bin",
+        "data dir",
+        launch_args,
+        &state_dir,
+    ] {
+        assert!(
+            !serialized.contains(needle),
+            "launch result leaked {needle:?}: {serialized}"
+        );
+    }
+
+    let calls = launcher.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].game_id, GAME_1);
+    assert_eq!(calls[0].exe_path, exe);
+    assert_eq!(calls[0].working_dir.as_deref(), Some(workdir.as_path()));
+    assert_eq!(
+        calls[0].args,
+        vec!["--fullscreen", "--name=two words", "third arg"]
+    );
+
+    let records = {
+        let guard = lock_store(&store);
+        guard.game_assignments(PC_ID).unwrap()
+    };
+    let stored = records.iter().find(|r| r.game_id == GAME_1).unwrap();
+    assert_eq!(stored.health_status, "valid");
+    assert_eq!(
+        stored.health_checked_at.as_deref(),
+        Some(iso(fixed_now()).as_str())
+    );
+
+    let list_resp = dispatch_request(
+        &handler,
+        Request {
+            id: "list-after-launch".into(),
+            method: "list_games".into(),
+            params: json!({}),
+        },
+    );
+    assert!(list_resp.ok);
+    assert_eq!(list_resp.result.unwrap()["games"][0]["health"], "valid");
+
+    let rows = {
+        let guard = lock_store(&store);
+        guard.journal_rows().unwrap()
+    };
+    let launched = rows
+        .iter()
+        .find(|row| row.event_type == "game.launched")
+        .expect("game.launched journal entry");
+    assert_eq!(launched.entity_id.as_deref(), Some(GAME_1));
+    let details: serde_json::Value = serde_json::from_str(&launched.details_json).unwrap();
+    assert_eq!(
+        details,
+        json!({
+            "game_id": GAME_1,
+            "installation_id": installation_id,
+            "pid": 4242,
+            "success": true
+        })
+    );
+    for needle in [
+        "exe_path",
+        "launch_args",
+        "working_dir",
+        "game.exe",
+        "bin",
+        "data dir",
+        launch_args,
+        &state_dir,
+    ] {
+        assert!(
+            !launched.details_json.contains(needle),
+            "journal leaked {needle:?}: {}",
+            launched.details_json
+        );
+    }
+}
+
+#[tokio::test]
+async fn ipc_launch_game_failure_matrix_maps_errors_and_health() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = Arc::new(test_config(dir.path()));
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let status = Arc::new(RuntimeStatus::new());
+    provision_empty_cache_for_list_games_tests(&store, &config, &protector, &clock).await;
+
+    let exe = dir.path().join("game.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+    let workdir = dir.path().join("data");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let exe_str = exe.to_string_lossy().into_owned();
+    let workdir_str = workdir.to_string_lossy().into_owned();
+    let missing_exe = dir
+        .path()
+        .join("missing")
+        .join("game.exe")
+        .to_string_lossy()
+        .into_owned();
+    let state_dir = dir.path().to_string_lossy().into_owned();
+
+    let game_id = |n: u32| format!("44444444-4444-4444-8444-{n:012}");
+    let g3 = game_id(3);
+    let g4 = game_id(4);
+    let g5 = game_id(5);
+    let g6 = game_id(6);
+    let g7 = game_id(7);
+    let games = vec![
+        launch_game_input(
+            GAME_1,
+            Some(exe_str.clone()),
+            None,
+            Some(workdir_str.clone()),
+            true,
+        ),
+        launch_game_input(
+            GAME_2,
+            Some(exe_str.clone()),
+            None,
+            Some(workdir_str.clone()),
+            false,
+        ),
+        launch_game_input(
+            &g3,
+            Some(missing_exe.clone()),
+            None,
+            Some(workdir_str.clone()),
+            true,
+        ),
+        launch_game_input(
+            &g4,
+            Some("relative/game.exe".into()),
+            None,
+            Some(workdir_str.clone()),
+            true,
+        ),
+        launch_game_input(
+            &g5,
+            Some(workdir_str.clone()),
+            None,
+            Some(workdir_str.clone()),
+            true,
+        ),
+        launch_game_input(
+            &g6,
+            Some(exe_str.clone()),
+            None,
+            Some(workdir_str.clone()),
+            true,
+        ),
+        launch_game_input(
+            &g7,
+            Some(exe_str.clone()),
+            Some("'unterminated"),
+            Some(workdir_str.clone()),
+            true,
+        ),
+    ];
+    let records = seed_launch_assignments(&store, games);
+    let iid = |gid: &str| installation_id_for(&records, gid);
+    {
+        let guard = lock_store(&store);
+        assert!(guard
+            .set_game_health(PC_ID, &g6, "missing", "2026-12-20T09:00:00Z")
+            .unwrap());
+    }
+
+    let launcher = RecordingLauncher::new();
+    let handler = launch_test_handler(
+        &store,
+        &protector,
+        &status,
+        &config,
+        &clock,
+        Arc::clone(&launcher),
+    );
+    let iid_1 = iid(GAME_1);
+    let iid_2 = iid(GAME_2);
+    let iid_3 = iid(&g3);
+    let iid_4 = iid(&g4);
+    let iid_5 = iid(&g5);
+    let iid_6 = iid(&g6);
+    let iid_7 = iid(&g7);
+
+    let err = launch_request(
+        &handler,
+        "unknown-game",
+        "44444444-4444-4444-8444-000000000099",
+        &iid_1,
+    )
+    .error
+    .unwrap();
+    assert_eq!(err.code, "game_not_found");
+    assert_eq!(err.message, "That game isn't assigned to this station.");
+
+    let err = launch_request(&handler, "wrong-install", GAME_1, &iid_2)
+        .error
+        .unwrap();
+    assert_eq!(err.code, "installation_not_found");
+    assert_eq!(
+        err.message,
+        "The game library on this station changed. Refresh the library and try again."
+    );
+
+    let err = launch_request(&handler, "disabled", GAME_2, &iid_2)
+        .error
+        .unwrap();
+    assert_eq!(err.code, "game_disabled");
+    assert_eq!(
+        err.message,
+        "This game is turned off on this station. Ask staff for help."
+    );
+
+    let err = launch_request(&handler, "missing-exe", &g3, &iid_3)
+        .error
+        .unwrap();
+    assert_eq!(err.code, "game_not_installed");
+    assert_eq!(
+        err.message,
+        "This game isn't installed on this station. Ask staff for help."
+    );
+    assert!(!err.message.contains(&state_dir));
+    assert!(!err.message.contains("game.exe"));
+
+    let err = launch_request(&handler, "relative-exe", &g4, &iid_4)
+        .error
+        .unwrap();
+    assert_eq!(err.code, "game_not_installed");
+    assert!(!err.message.contains("relative/game.exe"));
+
+    let err = launch_request(&handler, "dir-exe", &g5, &iid_5)
+        .error
+        .unwrap();
+    assert_eq!(err.code, "game_not_installed");
+    assert!(!err.message.contains(&state_dir));
+
+    let err = launch_request(&handler, "pre-missing", &g6, &iid_6)
+        .error
+        .unwrap();
+    assert_eq!(err.code, "game_not_installed");
+
+    let err = launch_request(&handler, "bad-args", &g7, &iid_7)
+        .error
+        .unwrap();
+    assert_eq!(err.code, "launch_failed");
+    assert_eq!(
+        err.message,
+        "The game's launch settings are invalid. Ask staff to check them."
+    );
+
+    assert_eq!(launcher.call_count(), 0);
+
+    let records = {
+        let guard = lock_store(&store);
+        guard.game_assignments(PC_ID).unwrap()
+    };
+    let stored = |gid: &str| records.iter().find(|r| r.game_id == gid).unwrap();
+    assert_eq!(stored(&g3).health_status, "missing");
+    assert_eq!(
+        stored(&g3).health_checked_at.as_deref(),
+        Some(iso(fixed_now()).as_str())
+    );
+    assert_eq!(stored(&g4).health_status, "invalid");
+    assert_eq!(
+        stored(&g4).health_checked_at.as_deref(),
+        Some(iso(fixed_now()).as_str())
+    );
+    assert_eq!(stored(&g5).health_status, "invalid");
+    assert_eq!(stored(&g6).health_status, "missing");
+    assert_eq!(
+        stored(&g6).health_checked_at.as_deref(),
+        Some("2026-12-20T09:00:00Z")
+    );
+    assert_eq!(stored(&g7).health_status, "unknown");
+    assert_eq!(stored(GAME_1).health_status, "unknown");
+    assert_eq!(stored(GAME_2).health_status, "unknown");
+
+    let rows = {
+        let guard = lock_store(&store);
+        guard.journal_rows().unwrap()
+    };
+    let failed = |gid: &str| {
+        rows.iter()
+            .filter(|row| {
+                row.event_type == "game.launch_failed" && row.entity_id.as_deref() == Some(gid)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (gid, installation_id, reason) in [
+        (g3.as_str(), iid_3.as_str(), "missing"),
+        (g4.as_str(), iid_4.as_str(), "invalid"),
+        (g5.as_str(), iid_5.as_str(), "invalid"),
+        (g6.as_str(), iid_6.as_str(), "missing"),
+    ] {
+        let entries = failed(gid);
+        assert_eq!(entries.len(), 1, "expected one launch failure for {gid}");
+        let details: serde_json::Value = serde_json::from_str(&entries[0].details_json).unwrap();
+        assert_eq!(
+            details,
+            json!({
+                "game_id": gid,
+                "installation_id": installation_id,
+                "reason": reason,
+                "success": false
+            })
+        );
+        assert!(!entries[0].details_json.contains(&state_dir));
+    }
+    assert!(failed(GAME_1).is_empty());
+    assert!(failed(GAME_2).is_empty());
+    assert!(failed(&g7).is_empty());
+}
+
+#[tokio::test]
+async fn ipc_launch_game_launcher_error_is_sanitized_and_health_stays_valid() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = Arc::new(test_config(dir.path()));
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let status = Arc::new(RuntimeStatus::new());
+    provision_empty_cache_for_list_games_tests(&store, &config, &protector, &clock).await;
+
+    let exe = dir.path().join("game.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+    let workdir = dir.path().join("data");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let launch_args = "--secret-flag value";
+    let records = seed_launch_assignments(
+        &store,
+        vec![launch_game_input(
+            GAME_1,
+            Some(exe.to_string_lossy().into_owned()),
+            Some(launch_args),
+            Some(workdir.to_string_lossy().into_owned()),
+            true,
+        )],
+    );
+    let installation_id = installation_id_for(&records, GAME_1);
+    let state_dir = dir.path().to_string_lossy().into_owned();
+
+    let launcher = RecordingLauncher::failing("PermissionDenied");
+    let handler = launch_test_handler(
+        &store,
+        &protector,
+        &status,
+        &config,
+        &clock,
+        Arc::clone(&launcher),
+    );
+    let resp = launch_request(&handler, "launch-fail", GAME_1, &installation_id);
+    assert!(!resp.ok);
+    assert!(resp.result.is_none());
+    let err = resp.error.unwrap();
+    assert_eq!(err.code, "launch_failed");
+    assert_eq!(
+        err.message,
+        "The game couldn't start. Ask staff to check the installation."
+    );
+    for needle in [
+        "game.exe",
+        "PermissionDenied", // kind belongs in the journal, not the kiosk error.
+        "data",
+        launch_args,
+        "exe_path",
+        "launch_args",
+        "working_dir",
+        &state_dir,
+    ] {
+        assert!(
+            !err.message.contains(needle),
+            "launch error leaked {needle:?}: {}",
+            err.message
+        );
+    }
+
+    assert_eq!(launcher.call_count(), 1);
+    let records = {
+        let guard = lock_store(&store);
+        guard.game_assignments(PC_ID).unwrap()
+    };
+    let stored = records.iter().find(|r| r.game_id == GAME_1).unwrap();
+    assert_eq!(stored.health_status, "valid");
+    assert_eq!(
+        stored.health_checked_at.as_deref(),
+        Some(iso(fixed_now()).as_str())
+    );
+
+    let list_resp = dispatch_request(
+        &handler,
+        Request {
+            id: "list-failed-launch".into(),
+            method: "list_games".into(),
+            params: json!({}),
+        },
+    );
+    assert!(list_resp.ok);
+    assert_eq!(list_resp.result.unwrap()["games"][0]["health"], "valid");
+
+    let rows = {
+        let guard = lock_store(&store);
+        guard.journal_rows().unwrap()
+    };
+    assert!(rows.iter().all(|row| row.event_type != "game.launched"));
+    let failed = rows
+        .iter()
+        .find(|row| row.event_type == "game.launch_failed")
+        .expect("game.launch_failed journal entry");
+    assert_eq!(failed.entity_id.as_deref(), Some(GAME_1));
+    let details: serde_json::Value = serde_json::from_str(&failed.details_json).unwrap();
+    assert_eq!(
+        details,
+        json!({
+            "game_id": GAME_1,
+            "installation_id": installation_id,
+            "success": false,
+            "error_kind": "PermissionDenied"
+        })
+    );
+    for needle in [
+        "game.exe",
+        "data",
+        "secret-flag",
+        "exe_path",
+        "launch_args",
+        "working_dir",
+        &state_dir,
+    ] {
+        assert!(
+            !failed.details_json.contains(needle),
+            "journal leaked {needle:?}: {}",
+            failed.details_json
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn system_launcher_starts_real_detached_process_with_working_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("launch-test.sh");
+    let output = dir.path().join("pwd.txt");
+    let workdir = dir.path().join("work dir");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::write(&script, "#!/bin/sh\npwd -P > \"$1\"\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spec = LaunchSpec {
+        game_id: GAME_1.into(),
+        exe_path: script,
+        args: vec![output.to_string_lossy().into_owned()],
+        working_dir: Some(workdir.clone()),
+    };
+    let receipt = SystemLauncher
+        .launch(&spec)
+        .expect("system launcher spawns");
+    assert!(receipt.pid.is_some_and(|pid| pid > 0));
+
+    let expected = std::fs::canonicalize(&workdir).unwrap();
+    let expected = expected.to_string_lossy().into_owned();
+    let mut last = None;
+    for _ in 0..60 {
+        if let Ok(content) = std::fs::read_to_string(&output) {
+            let trimmed = content.trim().to_string();
+            if trimmed == expected {
+                return;
+            }
+            last = Some(trimmed);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("script did not report expected working dir {expected:?}; last={last:?}");
 }
 
 // ---------------------------------------------------------------------------

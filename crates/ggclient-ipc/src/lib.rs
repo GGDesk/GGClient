@@ -1,9 +1,8 @@
 //! Authenticated local IPC protocol for GGClient Agent.
 //!
 //! Framing is a 4-byte little-endian length prefix followed by UTF-8 JSON,
-//! capped at 64 KiB per frame. Exposes `ping`, `get_status` and the cached
-//! snapshot method `list_games`; every other method is rejected with
-//! `unsupported_method`.
+//! capped at 64 KiB per frame. Exposes `ping`, `get_status`, cached `list_games`
+//! and `launch_game`; every other method is rejected with `unsupported_method`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -218,6 +217,52 @@ pub struct GameSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ListGamesResult {
     pub games: Vec<GameSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchGameParams {
+    pub game_id: String,
+    pub installation_id: String,
+}
+
+impl LaunchGameParams {
+    /// Rejects blank, overly long or path-like identifiers before any handler
+    /// runs. Error messages never echo the supplied value.
+    pub fn validate(&self) -> Result<(), IpcError> {
+        validate_launch_identifier(&self.game_id, "game_id")?;
+        validate_launch_identifier(&self.installation_id, "installation_id")
+    }
+}
+
+fn validate_launch_identifier(value: &str, field: &str) -> Result<(), IpcError> {
+    if value.is_empty() {
+        return Err(IpcError::invalid_request(format!(
+            "invalid {field}: must not be empty"
+        )));
+    }
+    if value.chars().count() > 128 {
+        return Err(IpcError::invalid_request(format!(
+            "invalid {field}: must be at most 128 characters"
+        )));
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(IpcError::invalid_request(format!(
+            "invalid {field}: must not contain whitespace or control characters"
+        )));
+    }
+    if value.contains('/') || value.contains('\\') || value.contains("..") {
+        return Err(IpcError::invalid_request(format!(
+            "invalid {field}: must not contain path separators or '..'"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaunchGameResult {
+    pub launched: bool,
+    pub game_id: String,
 }
 
 #[derive(Debug, Error)]

@@ -8,6 +8,7 @@ pub mod config;
 pub mod error;
 pub mod heartbeat;
 pub mod instance;
+pub mod launch;
 pub mod status;
 pub mod time;
 
@@ -34,6 +35,10 @@ pub use config::{
 pub use error::CoreError;
 pub use heartbeat::{AttemptOutcome, HeartbeatConfig, HeartbeatMachine, HeartbeatStep};
 pub use instance::{DevFileInstanceGuard, InstanceGuard, InstanceLock};
+pub use launch::{
+    check_install, parse_launch_args, GameLauncher, InstallCheck, LaunchArgsError, LaunchError,
+    LaunchReceipt, LaunchSpec, SystemLauncher,
+};
 pub use status::{AgentIpcHandler, StoreJournalSink};
 pub use time::{
     apply_jitter, iso, parse_iso, Clock, FixedJitter, Jitter, RandomJitter, RuntimeStatus,

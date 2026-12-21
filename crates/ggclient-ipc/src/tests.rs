@@ -19,7 +19,8 @@ use crate::framing::{decode_frame, encode_frame, FrameError};
 use crate::unix::{verify_peer_uid, UnixIpcClient, UnixSocketServer};
 use crate::{
     dispatch_request, GameHealth, GameSummary, GetStatusResult, IpcError, IpcHandler,
-    ListGamesResult, MethodKind, PingResult, Request, MAX_FRAME_BYTES,
+    LaunchGameParams, LaunchGameResult, ListGamesResult, MethodKind, PingResult, Request,
+    MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
 use crate::{IpcTransportError, Response, ShutdownController};
@@ -28,6 +29,7 @@ struct FakeHandler {
     status_calls: AtomicUsize,
     ping_calls: AtomicUsize,
     list_games_calls: AtomicUsize,
+    launch_game_calls: AtomicUsize,
     fail_status: bool,
 }
 
@@ -37,6 +39,7 @@ impl FakeHandler {
             status_calls: AtomicUsize::new(0),
             ping_calls: AtomicUsize::new(0),
             list_games_calls: AtomicUsize::new(0),
+            launch_game_calls: AtomicUsize::new(0),
             fail_status: false,
         }
     }
@@ -46,6 +49,7 @@ impl FakeHandler {
             status_calls: AtomicUsize::new(0),
             ping_calls: AtomicUsize::new(0),
             list_games_calls: AtomicUsize::new(0),
+            launch_game_calls: AtomicUsize::new(0),
             fail_status: true,
         }
     }
@@ -108,6 +112,14 @@ impl IpcHandler for FakeHandler {
                     health: GameHealth::InvalidPath,
                 },
             ],
+        })
+    }
+
+    fn launch_game(&self, params: &LaunchGameParams) -> Result<LaunchGameResult, IpcError> {
+        self.launch_game_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(LaunchGameResult {
+            launched: true,
+            game_id: params.game_id.clone(),
         })
     }
 }
@@ -174,7 +186,7 @@ fn dispatch_only_allows_ping_and_get_status_and_validates_params() {
     assert!(resp.ok);
     assert_eq!(resp.result.unwrap()["games_cached"], 2);
 
-    for method in ["launch_game", "stop_game", "exec", "staff_unlock", ""] {
+    for method in ["stop_game", "exec", "staff_unlock", ""] {
         let resp = dispatch_request(
             &handler,
             Request {
@@ -199,7 +211,7 @@ fn dispatch_only_allows_ping_and_get_status_and_validates_params() {
         &handler,
         Request {
             id: "4".into(),
-            method: "launch_game".into(),
+            method: "stop_game".into(),
             params: json!({"game_id":"x"}),
         },
     );
@@ -274,6 +286,73 @@ fn dispatch_only_allows_ping_and_get_status_and_validates_params() {
     }
     assert_eq!(handler.list_games_calls.load(Ordering::SeqCst), 1);
 
+    // launch_game dispatches validated identifiers and never echoes installation_id.
+    assert_eq!(MethodKind::parse("launch_game"), Ok(MethodKind::LaunchGame));
+    let resp = dispatch_request(
+        &handler,
+        Request {
+            id: "5d".into(),
+            method: "launch_game".into(),
+            params: json!({
+                "game_id": "44444444-4444-4444-8444-000000000001",
+                "installation_id": "66666666-6666-4666-8666-000000000001"
+            }),
+        },
+    );
+    assert!(resp.ok);
+    assert_eq!(
+        resp.result,
+        Some(json!({
+            "launched": true,
+            "game_id": "44444444-4444-4444-8444-000000000001"
+        }))
+    );
+    assert_eq!(handler.launch_game_calls.load(Ordering::SeqCst), 1);
+
+    let bad_launch_params = [
+        // Missing installation_id.
+        json!({"game_id": "44444444-4444-4444-8444-000000000001"}),
+        // Extra path-like key.
+        json!({
+            "game_id": "44444444-4444-4444-8444-000000000001",
+            "installation_id": "66666666-6666-4666-8666-000000000001",
+            "exe_path": "C:\\Games\\game.exe"
+        }),
+        // Wrong types / non-objects.
+        json!({
+            "game_id": "44444444-4444-4444-8444-000000000001",
+            "installation_id": 123
+        }),
+        json!(null),
+        json!([]),
+        // Blank, path-like, whitespace, control characters, oversized.
+        json!({"game_id": "", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+        json!({"game_id": "44444444-4444-4444-8444-000000000001", "installation_id": ""}),
+        json!({"game_id": "../x", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+        json!({"game_id": "a/b", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+        json!({"game_id": "a\\b", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+        json!({"game_id": "game id", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+        json!({"game_id": "game\nid", "installation_id": "66666666-6666-4666-8666-000000000001"}),
+        json!({
+            "game_id": "x".repeat(129),
+            "installation_id": "66666666-6666-4666-8666-000000000001"
+        }),
+    ];
+    for params in bad_launch_params {
+        let resp = dispatch_request(
+            &handler,
+            Request {
+                id: "5e".into(),
+                method: "launch_game".into(),
+                params,
+            },
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "invalid_request");
+    }
+    // Malformed launch params never reach the handler.
+    assert_eq!(handler.launch_game_calls.load(Ordering::SeqCst), 1);
+
     let failing = FakeHandler::failing_status();
     let resp = dispatch_request(
         &failing,
@@ -332,17 +411,28 @@ async fn unix_socket_roundtrip_handshake_methods_and_journal() {
     assert_eq!(result["next_heartbeat_in_s"], 28);
 
     let unsupported = client
-        .request(
-            "launch_game",
-            json!({"game_id": "x"}),
-            Duration::from_secs(3),
-        )
+        .request("stop_game", json!({"game_id": "x"}), Duration::from_secs(3))
         .await
         .expect("unsupported response");
     assert!(!unsupported.ok);
     assert_eq!(unsupported.error.unwrap().code, "unsupported_method");
     assert_eq!(handler.status_calls.load(Ordering::SeqCst), 1);
     assert_eq!(handler.ping_calls.load(Ordering::SeqCst), 1);
+
+    let launch = client
+        .request(
+            "launch_game",
+            json!({
+                "game_id": "44444444-4444-4444-8444-000000000001",
+                "installation_id": "66666666-6666-4666-8666-000000000001"
+            }),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("launch response");
+    assert!(launch.ok);
+    assert_eq!(launch.result.unwrap()["launched"], true);
+    assert_eq!(handler.launch_game_calls.load(Ordering::SeqCst), 1);
 
     // Bad params is an error response, not a disconnect.
     let bad = client

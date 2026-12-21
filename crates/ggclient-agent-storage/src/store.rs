@@ -25,6 +25,8 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("secret error: {0}")]
     Secret(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("database corrupt: {0}")]
@@ -690,6 +692,29 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Updates the locally observed install health for one cached assignment.
+    /// Returns whether a matching row existed and was updated.
+    pub fn set_game_health(
+        &self,
+        pc_id: &str,
+        game_id: &str,
+        health_status: &str,
+        checked_at: &str,
+    ) -> Result<bool, StorageError> {
+        if !matches!(health_status, "unknown" | "valid" | "missing" | "invalid") {
+            return Err(StorageError::InvalidInput(format!(
+                "unsupported game health status '{health_status}'"
+            )));
+        }
+        let changed = self.conn.execute(
+            "UPDATE game_assignments
+             SET health_status = ?1, health_checked_at = ?2
+             WHERE pc_id = ?3 AND game_id = ?4",
+            params![health_status, checked_at, pc_id, game_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn assignment_count(&self, pc_id: &str) -> Result<i64, StorageError> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM game_assignments WHERE pc_id = ?1",
@@ -1281,5 +1306,86 @@ mod tests {
             Some("2026-12-20T10:00:04Z")
         );
         assert!(store.outbox_rows().unwrap().is_empty());
+    }
+
+    #[test]
+    fn set_game_health_updates_matching_rows_and_rejects_invalid_status() {
+        let dir = tempdir().unwrap();
+        let mut store = StateStore::open_in_dir(dir.path()).unwrap();
+        let pc_id = "11111111-1111-4111-8111-111111111111";
+        let game_id = "44444444-4444-4444-8444-000000000001";
+        let game = GameAssignmentInput {
+            pc_id: pc_id.into(),
+            game_id: game_id.into(),
+            name: "Game 1".into(),
+            artwork_url: None,
+            description: None,
+            enabled: true,
+            exe_path: Some("C:\\Games\\game.exe".into()),
+            launch_args: None,
+            working_dir: None,
+            is_installed: true,
+        };
+        store
+            .apply_sync(
+                pc_id,
+                "{}",
+                None,
+                None,
+                "2026-12-20T10:00:00Z",
+                &[game],
+                &[],
+            )
+            .unwrap();
+
+        let initial = store.game_assignments(pc_id).unwrap();
+        assert_eq!(initial[0].health_status, "unknown");
+        assert!(initial[0].health_checked_at.is_none());
+
+        for (index, status) in ["valid", "missing", "invalid", "unknown"]
+            .into_iter()
+            .enumerate()
+        {
+            let checked_at = format!("2026-12-20T10:00:0{}Z", index + 1);
+            assert!(store
+                .set_game_health(pc_id, game_id, status, &checked_at)
+                .unwrap());
+            let rows = store.game_assignments(pc_id).unwrap();
+            assert_eq!(rows[0].health_status, status);
+            assert_eq!(
+                rows[0].health_checked_at.as_deref(),
+                Some(checked_at.as_str())
+            );
+        }
+
+        // Missing pc/game combination reports no row changed.
+        assert!(!store
+            .set_game_health(
+                pc_id,
+                "44444444-4444-4444-8444-999999999999",
+                "valid",
+                "2026-12-20T10:01:00Z"
+            )
+            .unwrap());
+        assert!(!store
+            .set_game_health(
+                "99999999-9999-4999-8999-999999999999",
+                game_id,
+                "valid",
+                "2026-12-20T10:01:00Z"
+            )
+            .unwrap());
+
+        // Invalid health status is rejected before touching the row.
+        let err = store
+            .set_game_health(pc_id, game_id, "broken", "2026-12-20T10:02:00Z")
+            .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidInput(_)));
+        let rows = store.game_assignments(pc_id).unwrap();
+        assert_eq!(rows[0].health_status, "unknown");
+        assert_eq!(
+            rows[0].health_checked_at.as_deref(),
+            Some("2026-12-20T10:00:04Z")
+        );
     }
 }

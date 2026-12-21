@@ -2,13 +2,17 @@ use std::sync::Arc;
 
 use ggclient_agent_storage::SecretProtector;
 use ggclient_ipc::{
-    GameHealth, GameSummary, GetStatusResult, IpcError, IpcHandler, JournalSink, ListGamesResult,
-    PingResult,
+    GameHealth, GameSummary, GetStatusResult, IpcError, IpcHandler, JournalSink, LaunchGameParams,
+    LaunchGameResult, ListGamesResult, PingResult,
 };
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::time::{parse_iso, Clock, RuntimeStatus};
+use crate::launch::{
+    check_install, parse_launch_args, GameLauncher, InstallCheck, LaunchError, LaunchSpec,
+    SystemLauncher,
+};
+use crate::time::{iso, parse_iso, Clock, RuntimeStatus};
 use crate::{lock_store, SharedStore};
 
 /// Persists IPC audit events into the local `journal` table. Callers pass only
@@ -33,13 +37,15 @@ impl JournalSink for StoreJournalSink {
 }
 
 /// `ggclient-ipc` handler backed by the live agent state. Exposes `ping`,
-/// `get_status` and cached `list_games`; all other methods are rejected in dispatch.
+/// `get_status`, cached `list_games` and `launch_game`; all other methods are
+/// rejected in dispatch.
 pub struct AgentIpcHandler {
     store: SharedStore,
     protector: Arc<dyn SecretProtector>,
     status: Arc<RuntimeStatus>,
     config: Arc<Config>,
     clock: Arc<dyn Clock>,
+    launcher: Arc<dyn GameLauncher>,
 }
 
 impl AgentIpcHandler {
@@ -56,7 +62,13 @@ impl AgentIpcHandler {
             status,
             config,
             clock,
+            launcher: Arc::new(SystemLauncher),
         }
+    }
+
+    pub fn with_launcher(mut self, launcher: Arc<dyn GameLauncher>) -> Self {
+        self.launcher = launcher;
+        self
     }
 }
 
@@ -64,6 +76,29 @@ fn ipc_storage_error(err: impl std::fmt::Display) -> IpcError {
     // Log details locally; never leak raw paths/stack traces across IPC.
     tracing::error!(error = %err, "local state unavailable for IPC request");
     IpcError::agent_not_ready("local state unavailable")
+}
+
+impl AgentIpcHandler {
+    fn persist_game_health(
+        &self,
+        pc_id: &str,
+        game_id: &str,
+        health_status: &str,
+        checked_at: &str,
+    ) -> Result<(), IpcError> {
+        let guard = lock_store(&self.store);
+        guard
+            .set_game_health(pc_id, game_id, health_status, checked_at)
+            .map_err(ipc_storage_error)?;
+        Ok(())
+    }
+
+    fn journal_game_event(&self, event_type: &str, game_id: &str, details: &Value) {
+        let mut guard = lock_store(&self.store);
+        if let Err(err) = guard.journal(event_type, Some(game_id), details) {
+            tracing::warn!(error = %err, event_type, "failed to persist journal entry");
+        }
+    }
 }
 
 /// Maximum number of cached games returned over IPC.
@@ -191,6 +226,155 @@ impl IpcHandler for AgentIpcHandler {
         });
         games.truncate(MAX_LIST_GAMES);
         Ok(ListGamesResult { games })
+    }
+
+    fn launch_game(&self, params: &LaunchGameParams) -> Result<LaunchGameResult, IpcError> {
+        params.validate()?;
+        let record = {
+            let guard = lock_store(&self.store);
+            let prov = guard
+                .provisioning()
+                .map_err(ipc_storage_error)?
+                .ok_or_else(|| IpcError::agent_not_ready("PC is not provisioned"))?;
+            guard
+                .game_assignments(&prov.pc_id)
+                .map_err(ipc_storage_error)?
+                .into_iter()
+                .find(|record| record.game_id == params.game_id)
+                .ok_or_else(|| {
+                    IpcError::new(
+                        "game_not_found",
+                        "That game isn't assigned to this station.",
+                    )
+                })?
+        };
+
+        if record.installation_id != params.installation_id {
+            return Err(IpcError::new(
+                "installation_not_found",
+                "The game library on this station changed. Refresh the library and try again.",
+            ));
+        }
+        if !record.enabled {
+            return Err(IpcError::new(
+                "game_disabled",
+                "This game is turned off on this station. Ask staff for help.",
+            ));
+        }
+        let args = parse_launch_args(record.launch_args.as_deref()).map_err(|_| {
+            IpcError::new(
+                "launch_failed",
+                "The game's launch settings are invalid. Ask staff to check them.",
+            )
+        })?;
+
+        let not_installed = || {
+            IpcError::new(
+                "game_not_installed",
+                "This game isn't installed on this station. Ask staff for help.",
+            )
+        };
+
+        if matches!(record.health_status.as_str(), "missing" | "invalid") {
+            self.journal_game_event(
+                "game.launch_failed",
+                &record.game_id,
+                &serde_json::json!({
+                    "game_id": record.game_id,
+                    "installation_id": record.installation_id,
+                    "reason": record.health_status,
+                    "success": false
+                }),
+            );
+            return Err(not_installed());
+        }
+
+        let checked_at = iso(self.clock.now());
+        match check_install(record.exe_path.as_deref(), record.working_dir.as_deref()) {
+            InstallCheck::Missing => {
+                self.persist_game_health(&record.pc_id, &record.game_id, "missing", &checked_at)?;
+                self.journal_game_event(
+                    "game.launch_failed",
+                    &record.game_id,
+                    &serde_json::json!({
+                        "game_id": record.game_id,
+                        "installation_id": record.installation_id,
+                        "reason": "missing",
+                        "success": false
+                    }),
+                );
+                Err(not_installed())
+            }
+            InstallCheck::Invalid => {
+                self.persist_game_health(&record.pc_id, &record.game_id, "invalid", &checked_at)?;
+                self.journal_game_event(
+                    "game.launch_failed",
+                    &record.game_id,
+                    &serde_json::json!({
+                        "game_id": record.game_id,
+                        "installation_id": record.installation_id,
+                        "reason": "invalid",
+                        "success": false
+                    }),
+                );
+                Err(not_installed())
+            }
+            InstallCheck::Valid {
+                exe_path,
+                working_dir,
+            } => {
+                self.persist_game_health(&record.pc_id, &record.game_id, "valid", &checked_at)?;
+                // The store lock is no longer held while the child process starts.
+                let spec = LaunchSpec {
+                    game_id: record.game_id.clone(),
+                    exe_path,
+                    args,
+                    working_dir,
+                };
+                match self.launcher.launch(&spec) {
+                    Ok(receipt) => {
+                        self.journal_game_event(
+                            "game.launched",
+                            &record.game_id,
+                            &serde_json::json!({
+                                "game_id": record.game_id,
+                                "installation_id": record.installation_id,
+                                "pid": receipt.pid,
+                                "success": true
+                            }),
+                        );
+                        Ok(LaunchGameResult {
+                            launched: true,
+                            game_id: record.game_id,
+                        })
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            game_id = %record.game_id,
+                            error = %err,
+                            "game launch failed"
+                        );
+                        let error_kind = match &err {
+                            LaunchError::Spawn { kind } => kind.clone(),
+                        };
+                        self.journal_game_event(
+                            "game.launch_failed",
+                            &record.game_id,
+                            &serde_json::json!({
+                                "game_id": record.game_id,
+                                "installation_id": record.installation_id,
+                                "success": false,
+                                "error_kind": error_kind
+                            }),
+                        );
+                        Err(IpcError::new(
+                            "launch_failed",
+                            "The game couldn't start. Ask staff to check the installation.",
+                        ))
+                    }
+                }
+            }
+        }
     }
 }
 

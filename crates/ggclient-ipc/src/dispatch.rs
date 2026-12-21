@@ -1,8 +1,8 @@
 use serde_json::Value;
 
 use crate::{
-    EmptyParams, GetStatusResult, IpcError, ListGamesResult, PingResult, Request, Response,
-    AGENT_VERSION,
+    EmptyParams, GetStatusResult, IpcError, LaunchGameParams, LaunchGameResult, ListGamesResult,
+    PingResult, Request, Response, AGENT_VERSION,
 };
 
 /// Local audit sink for IPC handshakes/requests. Never receives secrets.
@@ -54,6 +54,10 @@ pub trait IpcHandler: Send + Sync {
     /// Returns the agent's cached game assignments from its last server
     /// snapshot. Must never include paths, launch arguments or working dirs.
     fn list_games(&self) -> Result<ListGamesResult, IpcError>;
+
+    /// Launches one assignment previously exposed by `list_games`. Callers
+    /// supply identifiers only; the agent validates paths locally.
+    fn launch_game(&self, params: &LaunchGameParams) -> Result<LaunchGameResult, IpcError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +65,7 @@ pub enum MethodKind {
     Ping,
     GetStatus,
     ListGames,
+    LaunchGame,
 }
 
 impl MethodKind {
@@ -69,6 +74,7 @@ impl MethodKind {
             "ping" => Ok(MethodKind::Ping),
             "get_status" => Ok(MethodKind::GetStatus),
             "list_games" => Ok(MethodKind::ListGames),
+            "launch_game" => Ok(MethodKind::LaunchGame),
             other => Err(IpcError::unsupported_method(other)),
         }
     }
@@ -95,6 +101,13 @@ fn parse_strict_empty_params(params: &Value, method: &str) -> Result<EmptyParams
     }
 }
 
+fn parse_launch_game_params(params: &Value, method: &str) -> Result<LaunchGameParams, IpcError> {
+    let parsed: LaunchGameParams = serde_json::from_value(params.clone())
+        .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
+    parsed.validate()?;
+    Ok(parsed)
+}
+
 /// Dispatches an already-parsed request; unknown methods never execute.
 pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
     let id = req.id.clone();
@@ -102,15 +115,11 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
         Ok(kind) => kind,
         Err(err) => return Response::error(id, err),
     };
-    let params_result = match kind {
-        MethodKind::ListGames => parse_strict_empty_params(&req.params, &req.method),
-        _ => parse_empty_params(&req.params, &req.method),
-    };
-    if let Err(err) = params_result {
-        return Response::error(id, err);
-    }
     match kind {
         MethodKind::Ping => {
+            if let Err(err) = parse_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
             let result = handler.ping();
             match serde_json::to_value(result) {
                 Ok(value) => Response::success(id, value),
@@ -123,32 +132,61 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
                 ),
             }
         }
-        MethodKind::GetStatus => match handler.get_status() {
-            Ok(status) => match serde_json::to_value(status) {
-                Ok(value) => Response::success(id, value),
-                Err(e) => Response::error(
-                    id,
-                    IpcError::new(
-                        "invalid_request",
-                        format!("failed to encode status result: {e}"),
+        MethodKind::GetStatus => {
+            if let Err(err) = parse_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.get_status() {
+                Ok(status) => match serde_json::to_value(status) {
+                    Ok(value) => Response::success(id, value),
+                    Err(e) => Response::error(
+                        id,
+                        IpcError::new(
+                            "invalid_request",
+                            format!("failed to encode status result: {e}"),
+                        ),
                     ),
-                ),
-            },
-            Err(err) => Response::error(id, err),
-        },
-        MethodKind::ListGames => match handler.list_games() {
-            Ok(result) => match serde_json::to_value(result) {
-                Ok(value) => Response::success(id, value),
-                Err(e) => Response::error(
-                    id,
-                    IpcError::new(
-                        "invalid_request",
-                        format!("failed to encode list_games result: {e}"),
+                },
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::ListGames => {
+            if let Err(err) = parse_strict_empty_params(&req.params, &req.method) {
+                return Response::error(id, err);
+            }
+            match handler.list_games() {
+                Ok(result) => match serde_json::to_value(result) {
+                    Ok(value) => Response::success(id, value),
+                    Err(e) => Response::error(
+                        id,
+                        IpcError::new(
+                            "invalid_request",
+                            format!("failed to encode list_games result: {e}"),
+                        ),
                     ),
-                ),
-            },
-            Err(err) => Response::error(id, err),
-        },
+                },
+                Err(err) => Response::error(id, err),
+            }
+        }
+        MethodKind::LaunchGame => {
+            let params = match parse_launch_game_params(&req.params, &req.method) {
+                Ok(params) => params,
+                Err(err) => return Response::error(id, err),
+            };
+            match handler.launch_game(&params) {
+                Ok(result) => match serde_json::to_value(result) {
+                    Ok(value) => Response::success(id, value),
+                    Err(e) => Response::error(
+                        id,
+                        IpcError::new(
+                            "invalid_request",
+                            format!("failed to encode launch_game result: {e}"),
+                        ),
+                    ),
+                },
+                Err(err) => Response::error(id, err),
+            }
+        }
     }
 }
 
