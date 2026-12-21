@@ -662,7 +662,8 @@ impl StateStore {
     pub fn game_assignments(&self, pc_id: &str) -> Result<Vec<GameAssignmentRecord>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT pc_id, game_id, installation_id, name, artwork_url, description, enabled,
-                    exe_path, launch_args, working_dir, is_installed_server, health_status, health_checked_at
+                    exe_path, launch_args, working_dir, is_installed_server,
+                    COALESCE(CAST(health_status AS TEXT), '') AS health_status, health_checked_at
              FROM game_assignments WHERE pc_id = ?1 ORDER BY name COLLATE NOCASE, game_id",
         )?;
         let rows = stmt.query_map(params![pc_id], |r| {

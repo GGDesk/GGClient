@@ -1,6 +1,9 @@
 use serde_json::Value;
 
-use crate::{EmptyParams, GetStatusResult, IpcError, PingResult, Request, Response, AGENT_VERSION};
+use crate::{
+    EmptyParams, GetStatusResult, IpcError, ListGamesResult, PingResult, Request, Response,
+    AGENT_VERSION,
+};
 
 /// Local audit sink for IPC handshakes/requests. Never receives secrets.
 pub trait JournalSink: Send + Sync {
@@ -37,8 +40,8 @@ impl JournalSink for MemoryJournal {
     }
 }
 
-/// Agent status surface exposed over IPC. Phase 1 implements only `ping` and
-/// `get_status`; future methods must be added explicitly here.
+/// Agent status surface exposed over IPC. Only explicitly listed methods can
+/// be dispatched; future methods must be added here.
 pub trait IpcHandler: Send + Sync {
     fn agent_version(&self) -> String {
         AGENT_VERSION.to_string()
@@ -47,12 +50,17 @@ pub trait IpcHandler: Send + Sync {
     fn ping(&self) -> PingResult;
 
     fn get_status(&self) -> Result<GetStatusResult, IpcError>;
+
+    /// Returns the agent's cached game assignments from its last server
+    /// snapshot. Must never include paths, launch arguments or working dirs.
+    fn list_games(&self) -> Result<ListGamesResult, IpcError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MethodKind {
     Ping,
     GetStatus,
+    ListGames,
 }
 
 impl MethodKind {
@@ -60,6 +68,7 @@ impl MethodKind {
         match method {
             "ping" => Ok(MethodKind::Ping),
             "get_status" => Ok(MethodKind::GetStatus),
+            "list_games" => Ok(MethodKind::ListGames),
             other => Err(IpcError::unsupported_method(other)),
         }
     }
@@ -75,6 +84,17 @@ fn parse_empty_params(params: &Value, method: &str) -> Result<EmptyParams, IpcEr
         .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))
 }
 
+/// Stricter variant for methods where the kiosk must send a literal `{}`:
+/// null, arrays and objects with any extra keys are rejected.
+fn parse_strict_empty_params(params: &Value, method: &str) -> Result<EmptyParams, IpcError> {
+    match params {
+        Value::Object(map) if map.is_empty() => Ok(EmptyParams {}),
+        _ => Err(IpcError::invalid_request(format!(
+            "invalid params for {method}: expected an empty object"
+        ))),
+    }
+}
+
 /// Dispatches an already-parsed request; unknown methods never execute.
 pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
     let id = req.id.clone();
@@ -82,7 +102,11 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
         Ok(kind) => kind,
         Err(err) => return Response::error(id, err),
     };
-    if let Err(err) = parse_empty_params(&req.params, &req.method) {
+    let params_result = match kind {
+        MethodKind::ListGames => parse_strict_empty_params(&req.params, &req.method),
+        _ => parse_empty_params(&req.params, &req.method),
+    };
+    if let Err(err) = params_result {
         return Response::error(id, err);
     }
     match kind {
@@ -107,6 +131,19 @@ pub fn dispatch_request(handler: &dyn IpcHandler, req: Request) -> Response {
                     IpcError::new(
                         "invalid_request",
                         format!("failed to encode status result: {e}"),
+                    ),
+                ),
+            },
+            Err(err) => Response::error(id, err),
+        },
+        MethodKind::ListGames => match handler.list_games() {
+            Ok(result) => match serde_json::to_value(result) {
+                Ok(value) => Response::success(id, value),
+                Err(e) => Response::error(
+                    id,
+                    IpcError::new(
+                        "invalid_request",
+                        format!("failed to encode list_games result: {e}"),
                     ),
                 ),
             },

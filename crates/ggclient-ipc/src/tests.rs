@@ -18,7 +18,8 @@ use crate::framing::{decode_frame, encode_frame, FrameError};
 #[cfg(unix)]
 use crate::unix::{verify_peer_uid, UnixIpcClient, UnixSocketServer};
 use crate::{
-    dispatch_request, GetStatusResult, IpcError, IpcHandler, PingResult, Request, MAX_FRAME_BYTES,
+    dispatch_request, GameHealth, GameSummary, GetStatusResult, IpcError, IpcHandler,
+    ListGamesResult, MethodKind, PingResult, Request, MAX_FRAME_BYTES,
 };
 #[cfg(unix)]
 use crate::{IpcTransportError, Response, ShutdownController};
@@ -26,6 +27,7 @@ use crate::{IpcTransportError, Response, ShutdownController};
 struct FakeHandler {
     status_calls: AtomicUsize,
     ping_calls: AtomicUsize,
+    list_games_calls: AtomicUsize,
     fail_status: bool,
 }
 
@@ -34,6 +36,7 @@ impl FakeHandler {
         Self {
             status_calls: AtomicUsize::new(0),
             ping_calls: AtomicUsize::new(0),
+            list_games_calls: AtomicUsize::new(0),
             fail_status: false,
         }
     }
@@ -42,6 +45,7 @@ impl FakeHandler {
         Self {
             status_calls: AtomicUsize::new(0),
             ping_calls: AtomicUsize::new(0),
+            list_games_calls: AtomicUsize::new(0),
             fail_status: true,
         }
     }
@@ -78,6 +82,32 @@ impl IpcHandler for FakeHandler {
             api_reachable: true,
             games_cached: 2,
             pending_commands: 0,
+        })
+    }
+
+    fn list_games(&self) -> Result<ListGamesResult, IpcError> {
+        self.list_games_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ListGamesResult {
+            games: vec![
+                GameSummary {
+                    game_id: "44444444-4444-4444-8444-000000000001".into(),
+                    installation_id: "66666666-6666-4666-8666-000000000001".into(),
+                    name: "Game A".into(),
+                    artwork_url: Some("https://cdn.example/art-a.png".into()),
+                    description: Some("First game".into()),
+                    enabled: true,
+                    health: GameHealth::Valid,
+                },
+                GameSummary {
+                    game_id: "44444444-4444-4444-8444-000000000002".into(),
+                    installation_id: "66666666-6666-4666-8666-000000000002".into(),
+                    name: "Game B".into(),
+                    artwork_url: None,
+                    description: None,
+                    enabled: false,
+                    health: GameHealth::InvalidPath,
+                },
+            ],
         })
     }
 }
@@ -144,14 +174,7 @@ fn dispatch_only_allows_ping_and_get_status_and_validates_params() {
     assert!(resp.ok);
     assert_eq!(resp.result.unwrap()["games_cached"], 2);
 
-    for method in [
-        "launch_game",
-        "stop_game",
-        "exec",
-        "staff_unlock",
-        "list_games",
-        "",
-    ] {
+    for method in ["launch_game", "stop_game", "exec", "staff_unlock", ""] {
         let resp = dispatch_request(
             &handler,
             Request {
@@ -192,6 +215,64 @@ fn dispatch_only_allows_ping_and_get_status_and_validates_params() {
     );
     assert!(!resp.ok);
     assert_eq!(resp.error.unwrap().code, "invalid_request");
+
+    // list_games is dispatched explicitly and serializes exactly the safe fields.
+    assert_eq!(MethodKind::parse("list_games"), Ok(MethodKind::ListGames));
+    let resp = dispatch_request(
+        &handler,
+        Request {
+            id: "5b".into(),
+            method: "list_games".into(),
+            params: json!({}),
+        },
+    );
+    assert!(resp.ok);
+    assert_eq!(
+        resp.result.unwrap(),
+        json!({
+            "games": [
+                {
+                    "game_id": "44444444-4444-4444-8444-000000000001",
+                    "installation_id": "66666666-6666-4666-8666-000000000001",
+                    "name": "Game A",
+                    "artwork_url": "https://cdn.example/art-a.png",
+                    "description": "First game",
+                    "enabled": true,
+                    "health": "valid"
+                },
+                {
+                    "game_id": "44444444-4444-4444-8444-000000000002",
+                    "installation_id": "66666666-6666-4666-8666-000000000002",
+                    "name": "Game B",
+                    "artwork_url": null,
+                    "description": null,
+                    "enabled": false,
+                    "health": "invalid_path"
+                }
+            ]
+        })
+    );
+    assert_eq!(handler.list_games_calls.load(Ordering::SeqCst), 1);
+
+    // list_games only accepts a literal empty object.
+    for bad_params in [
+        json!({"unexpected": true}),
+        json!(null),
+        json!([]),
+        json!(""),
+    ] {
+        let resp = dispatch_request(
+            &handler,
+            Request {
+                id: "5c".into(),
+                method: "list_games".into(),
+                params: bad_params,
+            },
+        );
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "invalid_request");
+    }
+    assert_eq!(handler.list_games_calls.load(Ordering::SeqCst), 1);
 
     let failing = FakeHandler::failing_status();
     let resp = dispatch_request(

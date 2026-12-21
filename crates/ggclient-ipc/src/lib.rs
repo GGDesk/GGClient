@@ -1,8 +1,9 @@
 //! Authenticated local IPC protocol for GGClient Agent.
 //!
 //! Framing is a 4-byte little-endian length prefix followed by UTF-8 JSON,
-//! capped at 64 KiB per frame. Phase 1 exposes only `ping` and `get_status`;
-//! every other method is rejected with `unsupported_method`.
+//! capped at 64 KiB per frame. Exposes `ping`, `get_status` and the cached
+//! snapshot method `list_games`; every other method is rejected with
+//! `unsupported_method`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -187,6 +188,36 @@ pub struct GetStatusResult {
     pub api_reachable: bool,
     pub games_cached: i64,
     pub pending_commands: i64,
+}
+
+/// Health of a cached game installation as exposed over IPC. The kiosk never
+/// sees filesystem paths or validation details.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GameHealth {
+    #[default]
+    Unknown,
+    Valid,
+    Missing,
+    InvalidPath,
+}
+
+/// Safe subset of a cached game assignment. Never includes executable paths,
+/// launch arguments or working directories.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameSummary {
+    pub game_id: String,
+    pub installation_id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub health: GameHealth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ListGamesResult {
+    pub games: Vec<GameSummary>,
 }
 
 #[derive(Debug, Error)]

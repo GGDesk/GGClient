@@ -10,7 +10,7 @@ use ggclient_api::{
     AckRequest, ApiError, DeviceApi, DeviceCommand, DeviceMeResponse, GameAssignment,
     HeartbeatRequest, HeartbeatResponse, PcSnapshot,
 };
-use ggclient_ipc::{IpcHandler, ShutdownController};
+use ggclient_ipc::{dispatch_request, IpcHandler, Request, ShutdownController};
 use ggclient_updater::{ServiceRestarter, UpdateClient, UpdateSource};
 use serde_json::json;
 use tempfile::tempdir;
@@ -1010,6 +1010,347 @@ async fn ipc_handler_reports_ping_and_status_from_live_state() {
         IpcHandler::agent_version(&handler),
         env!("CARGO_PKG_VERSION")
     );
+}
+
+async fn provision_empty_cache_for_list_games_tests(
+    store: &SharedStore,
+    config: &Arc<Config>,
+    protector: &Arc<dyn SecretProtector>,
+    clock: &Arc<dyn Clock>,
+) {
+    let api = FakeApi::new();
+    api.push_me(Ok(make_me("available", 0, &[])));
+    provision(
+        store,
+        api.as_ref(),
+        config.as_ref(),
+        TOKEN.as_bytes(),
+        protector.as_ref(),
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ipc_list_games_returns_empty_without_provisioning_or_cache_and_rejects_bad_params() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = Arc::new(test_config(dir.path()));
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let status = Arc::new(RuntimeStatus::new());
+    let handler = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&protector),
+        Arc::clone(&status),
+        Arc::clone(&config),
+        Arc::clone(&clock),
+    );
+
+    let call = |id: &str, params: serde_json::Value| {
+        dispatch_request(
+            &handler,
+            Request {
+                id: id.into(),
+                method: "list_games".into(),
+                params,
+            },
+        )
+    };
+
+    // No provisioning yet: empty list, no agent_not_ready error.
+    let resp = call("1", json!({}));
+    assert!(resp.ok);
+    assert_eq!(resp.result, Some(json!({"games": []})));
+
+    // Only a literal empty object is accepted; extra keys/null/arrays fail.
+    for params in [
+        json!({"game_id": GAME_1}),
+        json!({"unexpected": true}),
+        json!(null),
+        json!([]),
+    ] {
+        let resp = call("2", params);
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "invalid_request");
+    }
+
+    // Provisioned but with no cached games: still empty, no error.
+    provision_empty_cache_for_list_games_tests(&store, &config, &protector, &clock).await;
+    let resp = call("3", json!({}));
+    assert!(resp.ok);
+    assert_eq!(resp.result, Some(json!({"games": []})));
+}
+
+#[tokio::test]
+async fn ipc_list_games_returns_safe_sorted_cached_assignments() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = Arc::new(test_config(dir.path()));
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let status = Arc::new(RuntimeStatus::new());
+    let handler = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&protector),
+        Arc::clone(&status),
+        Arc::clone(&config),
+        Arc::clone(&clock),
+    );
+    provision_empty_cache_for_list_games_tests(&store, &config, &protector, &clock).await;
+
+    let game = |game_id: &str,
+                name: &str,
+                artwork_url: Option<&str>,
+                description: Option<&str>,
+                enabled: bool,
+                exe: &str,
+                args: &str,
+                workdir: &str| ggclient_agent_storage::GameAssignmentInput {
+        pc_id: PC_ID.into(),
+        game_id: game_id.into(),
+        name: name.into(),
+        artwork_url: artwork_url.map(ToString::to_string),
+        description: description.map(ToString::to_string),
+        enabled,
+        exe_path: Some(exe.into()),
+        launch_args: Some(args.into()),
+        working_dir: Some(workdir.into()),
+        is_installed: enabled,
+    };
+    let games = vec![
+        game(
+            "44444444-4444-4444-8444-000000000030",
+            "Zulu",
+            Some("https://cdn.example/zulu.png"),
+            Some("Zulu description"),
+            true,
+            "C:\\Games\\Secret\\zulu.exe",
+            "--zulu-secret-arg",
+            "C:\\Games\\Secret\\Zulu",
+        ),
+        game(
+            "44444444-4444-4444-8444-000000000011",
+            "alpha title",
+            Some("https://cdn.example/alpha.png"),
+            Some("Alpha description"),
+            true,
+            "C:\\Games\\Secret\\alpha.exe",
+            "--alpha-secret-arg",
+            "C:\\Games\\Secret\\Alpha",
+        ),
+        game(
+            "44444444-4444-4444-8444-000000000020",
+            "bravo",
+            None,
+            None,
+            false,
+            "C:\\Games\\Secret\\bravo.exe",
+            "--bravo-secret-arg",
+            "C:\\Games\\Secret\\Bravo",
+        ),
+        game(
+            "44444444-4444-4444-8444-000000000010",
+            "Alpha Title",
+            None,
+            None,
+            false,
+            "C:\\Games\\Secret\\upper.exe",
+            "--upper-secret-arg",
+            "C:\\Games\\Secret\\Upper",
+        ),
+    ];
+    {
+        let mut guard = lock_store(&store);
+        guard
+            .apply_sync(
+                PC_ID,
+                &json!({"id": PC_ID}).to_string(),
+                Some("available"),
+                None,
+                &iso(fixed_now()),
+                &games,
+                &[],
+            )
+            .unwrap();
+    }
+    let stored = {
+        let guard = lock_store(&store);
+        guard.game_assignments(PC_ID).unwrap()
+    };
+    let installation_id = |game_id: &str| {
+        stored
+            .iter()
+            .find(|record| record.game_id == game_id)
+            .unwrap()
+            .installation_id
+            .clone()
+    };
+
+    let resp = dispatch_request(
+        &handler,
+        Request {
+            id: "list-games".into(),
+            method: "list_games".into(),
+            params: json!({}),
+        },
+    );
+    assert!(resp.ok, "unexpected error: {:?}", resp.error);
+    let result = resp.result.unwrap();
+
+    // Case-insensitive name sort, then game_id tie-break.
+    assert_eq!(
+        result,
+        json!({
+            "games": [
+                {
+                    "game_id": "44444444-4444-4444-8444-000000000010",
+                    "installation_id": installation_id("44444444-4444-4444-8444-000000000010"),
+                    "name": "Alpha Title",
+                    "artwork_url": null,
+                    "description": null,
+                    "enabled": false,
+                    "health": "unknown"
+                },
+                {
+                    "game_id": "44444444-4444-4444-8444-000000000011",
+                    "installation_id": installation_id("44444444-4444-4444-8444-000000000011"),
+                    "name": "alpha title",
+                    "artwork_url": "https://cdn.example/alpha.png",
+                    "description": "Alpha description",
+                    "enabled": true,
+                    "health": "unknown"
+                },
+                {
+                    "game_id": "44444444-4444-4444-8444-000000000020",
+                    "installation_id": installation_id("44444444-4444-4444-8444-000000000020"),
+                    "name": "bravo",
+                    "artwork_url": null,
+                    "description": null,
+                    "enabled": false,
+                    "health": "unknown"
+                },
+                {
+                    "game_id": "44444444-4444-4444-8444-000000000030",
+                    "installation_id": installation_id("44444444-4444-4444-8444-000000000030"),
+                    "name": "Zulu",
+                    "artwork_url": "https://cdn.example/zulu.png",
+                    "description": "Zulu description",
+                    "enabled": true,
+                    "health": "unknown"
+                }
+            ]
+        })
+    );
+
+    // Exactly the seven safe fields per game, and no path/secret leakage.
+    for item in result["games"].as_array().unwrap() {
+        let mut keys: Vec<&str> = item
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "artwork_url",
+                "description",
+                "enabled",
+                "game_id",
+                "health",
+                "installation_id",
+                "name"
+            ]
+        );
+    }
+    let serialized = serde_json::to_string(&result).unwrap();
+    let state_dir = dir.path().to_string_lossy().to_string();
+    for needle in [
+        "exe_path",
+        "launch_args",
+        "working_dir",
+        "C:",
+        "Secret",
+        "--alpha-secret-arg",
+        "--upper-secret-arg",
+        "--bravo-secret-arg",
+        "--zulu-secret-arg",
+    ] {
+        assert!(
+            !serialized.contains(needle),
+            "list_games leaked {needle:?}: {serialized}"
+        );
+    }
+    assert!(
+        !serialized.contains(&state_dir),
+        "list_games leaked state path: {serialized}"
+    );
+}
+
+#[tokio::test]
+async fn ipc_list_games_caps_at_200_after_sorting() {
+    let dir = tempdir().unwrap();
+    let store = open_store(dir.path());
+    let config = Arc::new(test_config(dir.path()));
+    let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+    let status = Arc::new(RuntimeStatus::new());
+    let handler = AgentIpcHandler::new(
+        Arc::clone(&store),
+        Arc::clone(&protector),
+        Arc::clone(&status),
+        Arc::clone(&config),
+        Arc::clone(&clock),
+    );
+    provision_empty_cache_for_list_games_tests(&store, &config, &protector, &clock).await;
+
+    let inputs: Vec<ggclient_agent_storage::GameAssignmentInput> = (0..205)
+        .map(|index| ggclient_agent_storage::GameAssignmentInput {
+            pc_id: PC_ID.into(),
+            game_id: format!("44444444-4444-4444-8444-{index:012}"),
+            name: format!("Game {index:03}"),
+            artwork_url: None,
+            description: None,
+            enabled: true,
+            exe_path: Some(format!("C:\\Games\\Cap\\game{index}.exe")),
+            launch_args: None,
+            working_dir: None,
+            is_installed: true,
+        })
+        .collect();
+    {
+        let mut guard = lock_store(&store);
+        guard
+            .apply_sync(
+                PC_ID,
+                &json!({"id": PC_ID}).to_string(),
+                Some("available"),
+                None,
+                &iso(fixed_now()),
+                &inputs,
+                &[],
+            )
+            .unwrap();
+    }
+
+    let resp = dispatch_request(
+        &handler,
+        Request {
+            id: "cap".into(),
+            method: "list_games".into(),
+            params: json!({}),
+        },
+    );
+    assert!(resp.ok);
+    let result = resp.result.unwrap();
+    let games = result["games"].as_array().unwrap();
+    assert_eq!(games.len(), 200);
+    assert_eq!(games.first().unwrap()["name"], "Game 000");
+    assert_eq!(games.last().unwrap()["name"], "Game 199");
+    assert!(!result.to_string().contains("Game 200"));
 }
 
 // ---------------------------------------------------------------------------
