@@ -83,6 +83,26 @@ Var GgClientSidLen
       DetailPrint "Keeping existing GGClient Agent configuration at $GgClientConfigPath"
     ${EndIf}
 
+    ; If an earlier installation left local pairing state, offer a clean reset
+    ; so the kiosk opens the first-run setup (workspace + 6-digit pairing code)
+    ; instead of the customer sign-in screen. Silent installs keep existing data.
+    ${IfNot} ${Silent}
+      ${If} ${FileExists} "$GgClientProgramData\GGClient\agent.db"
+      ${OrIf} ${FileExists} "$GgClientProgramData\GGClient\device-token.dpapi"
+        MessageBox MB_YESNO|MB_ICONQUESTION "GGDesk found saved station data from an earlier installation on this PC.$\r$\n$\r$\nYes: reset the saved pairing and show first-run setup (workspace and 6-digit pairing code).$\r$\nNo: keep the existing pairing and go straight to the customer sign-in screen."
+        Pop $GgClientExitCode
+        ${If} $GgClientExitCode == IDYES
+          Delete "$GgClientProgramData\GGClient\agent.db"
+          Delete "$GgClientProgramData\GGClient\agent.db-wal"
+          Delete "$GgClientProgramData\GGClient\agent.db-shm"
+          Delete "$GgClientProgramData\GGClient\device-token.dpapi"
+          DetailPrint "Reset saved GGDesk station pairing data for first-run setup"
+        ${Else}
+          DetailPrint "Keeping existing GGDesk station pairing data"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+
     ; Register (or idempotently update) and start the LocalSystem service.
     nsExec::ExecToStack '"$GgClientAgentDir\ggclient-agent.exe" install'
     Pop $GgClientExitCode
@@ -95,7 +115,7 @@ Var GgClientSidLen
         MessageBox MB_ICONEXCLAMATION|MB_OK "GGDesk Kiosk was installed, but the GGClientAgent service could not be registered. Run '$GgClientAgentDir\ggclient-agent.exe' install from an elevated prompt and check $GgClientConfigPath."
       ${EndIf}
     ${Else}
-      nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Start-Service -Name GGClientAgent -ErrorAction Stop; Start-Sleep -Milliseconds 1500; if ((Get-Service -Name GGClientAgent).Status -ne Running) { exit 1 }"'
+      nsExec::ExecToStack "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"Start-Service -Name GGClientAgent -ErrorAction Stop; Start-Sleep -Milliseconds 1500; if ((Get-Service -Name GGClientAgent).Status -ne 'Running') { exit 1 }$\""
       Pop $GgClientExitCode
       Pop $GgClientOutput
       ${If} $GgClientExitCode != 0
