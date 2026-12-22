@@ -64,8 +64,8 @@ CONFIGURATION:
   agent.toml in the working directory (or GGDESK_CONFIG, or
   %ProgramData%\\GGClient\\agent.toml on Windows). Environment overrides:
   GGDESK_API_BASE_URL, GGDESK_STATE_DIR, GGCLIENT_AUTO_UPDATE,
-  GGCLIENT_UPDATE_INTERVAL_S, GGCLIENT_UPDATE_URL, GGCLIENT_UPDATE_REPO,
-  GGCLIENT_GITHUB_TOKEN.
+  GGCLIENT_UPDATE_INTERVAL_S, GGCLIENT_GITHUB_TOKEN.
+  Auto-updates always check GitHub Releases for GGDesk/GGClient.
 ";
 
 fn main() {
@@ -1122,13 +1122,13 @@ mod tests {
         let state_dir = unique_temp_dir("update-check");
         let _ = std::fs::remove_dir_all(&state_dir);
         std::fs::create_dir_all(&state_dir).unwrap();
-        let mut config = Config::minimal("http://127.0.0.1:8000", state_dir.clone()).unwrap();
-        config.update_url = Some(format!("http://{addr}/manifest.json"));
-        config.normalize_and_validate().unwrap();
 
-        let report = update_check_with_config(&config, &state_dir)
-            .await
-            .expect("update check");
+        let source =
+            ggclient_updater::UpdateSource::custom(&format!("http://{addr}/manifest.json"))
+                .unwrap();
+        let client = UpdateClient::new(source).unwrap();
+        let current_version = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let report = client.check_and_stage(&current_version, &state_dir).await;
         server.join().unwrap();
         let value = serde_json::to_value(&report).unwrap();
         let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();

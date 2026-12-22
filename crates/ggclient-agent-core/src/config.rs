@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use ggclient_updater::{validate_repo, validate_update_url, UpdateSource};
+use ggclient_updater::{validate_repo, validate_update_url, UpdateSource, DEFAULT_UPDATE_REPO};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -422,17 +422,12 @@ impl Config {
         std::time::Duration::from_secs(self.update_interval_s)
     }
 
-    /// Builds the update source selected by configuration: custom manifest URL
-    /// when set, otherwise GitHub Releases (stable channel) with optional repo
-    /// override and bearer token.
+    /// Returns the GitHub Releases update source for `GGDesk/GGClient`.
+    /// Auto-updates always check that repository's stable GitHub releases;
+    /// legacy `update_url`/`update_repo` config values are ignored.
     pub fn update_source(&self) -> Result<UpdateSource, CoreError> {
-        if let Some(url) = &self.update_url {
-            UpdateSource::custom(url)
-                .map_err(|err| CoreError::Config(format!("update_url is invalid: {err}")))
-        } else {
-            UpdateSource::github(self.update_repo.as_deref(), self.github_token.as_deref())
-                .map_err(|err| CoreError::Config(format!("update_repo is invalid: {err}")))
-        }
+        UpdateSource::github(Some(DEFAULT_UPDATE_REPO), self.github_token.as_deref())
+            .map_err(|err| CoreError::Config(format!("update source is invalid: {err}")))
     }
 
     /// Convenience constructor for tests and dev consoles.

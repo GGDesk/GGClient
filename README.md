@@ -60,11 +60,10 @@ api_base_url = "https://ggapi.sparklee.space/api/v1"
 # state_dir = 'C:\ProgramData\GGClient'
 auto_update = true
 update_interval_s = 86400
-# update_repo = "GGDesk/GGClient"
 # kiosk_exe = 'C:\Program Files\GGDesk Kiosk\ggclient-kiosk.exe'
 ```
 
-Environment overrides: `GGDESK_API_BASE_URL`, `GGDESK_STATE_DIR`, and `GGCLIENT_*` update settings. Device tokens are stored protected (Windows DPAPI, machine scope) — never in config or logs.
+Auto-updates always check GitHub Releases for [`GGDesk/GGClient`](https://github.com/GGDesk/GGClient/releases/latest). Environment overrides: `GGDESK_API_BASE_URL`, `GGDESK_STATE_DIR`, `GGCLIENT_AUTO_UPDATE`, `GGCLIENT_UPDATE_INTERVAL_S`, and `GGCLIENT_GITHUB_TOKEN`. Device tokens are stored protected (Windows DPAPI, machine scope) — never in config or logs.
 
 ## Repository layout
 

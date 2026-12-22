@@ -588,10 +588,7 @@ fn config_update_defaults_clamps_validation_and_debug_redaction() {
     assert!(!debug.contains("updates.example.test"), "{debug}");
     assert!(!debug.contains("fork/GGClient"), "{debug}");
     assert!(debug.contains("<redacted>"), "{debug}");
-    assert_eq!(
-        overridden.update_source().unwrap().kind(),
-        "custom_manifest"
-    );
+    assert_eq!(overridden.update_source().unwrap().kind(), "github_release");
 
     let high = Config::load_with_env(&missing, |key| match key {
         ENV_API_BASE_URL => Some("http://127.0.0.1:8000".into()),

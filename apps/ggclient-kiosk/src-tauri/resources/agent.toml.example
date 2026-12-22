@@ -18,8 +18,7 @@ jitter_fraction = 0.2
 log_max_files = 7
 auto_update = true                             # default true
 update_interval_s = 86400                      # default 24 h; clamped to >= 3600
-# update_url = "https://updates.example.com/ggclient/manifest.json"
-# update_repo = "GGDesk/GGClient"
+# Auto-updates always check GitHub Releases for GGDesk/GGClient.
 # pipe_name = '\\.\pipe\ggclient-agent'
 # kiosk_sid = 'S-1-5-21-...'                   # SID allowed to use the kiosk pipe
 # kiosk_exe = 'C:\Program Files\GGDesk Kiosk\ggclient-kiosk.exe'
