@@ -323,20 +323,31 @@ pub struct SetupGamesResult {
     pub games: Vec<SetupGame>,
 }
 
-/// Credentials submitted by the kiosk to connect a workspace. `Debug` never
-/// prints the device token.
+/// Credentials submitted by the kiosk to connect a workspace. Supply exactly
+/// one of `device_token` (legacy fallback) or `pairing_code`. `Debug` never
+/// prints either secret.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SetupConnectParams {
     pub workspace_slug: String,
-    pub device_token: String,
+    #[serde(default)]
+    pub device_token: Option<String>,
+    #[serde(default)]
+    pub pairing_code: Option<String>,
 }
 
 impl std::fmt::Debug for SetupConnectParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SetupConnectParams")
             .field("workspace_slug", &self.workspace_slug)
-            .field("device_token", &"<redacted>")
+            .field(
+                "device_token",
+                &self.device_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "pairing_code",
+                &self.pairing_code.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -359,18 +370,36 @@ impl SetupConnectParams {
                 "invalid workspace_slug: use letters, numbers, hyphens, underscores or dots",
             ));
         }
-        let token = self.device_token.trim();
-        if token.is_empty() || token.len() > 4096 {
-            return Err(IpcError::invalid_request(
-                "invalid device_token: must be 1..=4096 characters",
-            ));
+        match (&self.device_token, &self.pairing_code) {
+            (Some(token), None) => {
+                let token = token.trim();
+                if token.is_empty() || token.len() > 4096 {
+                    return Err(IpcError::invalid_request(
+                        "invalid device_token: must be 1..=4096 characters",
+                    ));
+                }
+                if token.chars().any(|c| c.is_control()) {
+                    return Err(IpcError::invalid_request(
+                        "invalid device_token: must not contain control characters",
+                    ));
+                }
+                Ok(())
+            }
+            (None, Some(code)) => {
+                if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(IpcError::invalid_request(
+                        "invalid pairing_code: must be exactly 6 ASCII digits",
+                    ));
+                }
+                Ok(())
+            }
+            (Some(_), Some(_)) => Err(IpcError::invalid_request(
+                "supply exactly one of device_token or pairing_code",
+            )),
+            (None, None) => Err(IpcError::invalid_request(
+                "supply exactly one of device_token or pairing_code",
+            )),
         }
-        if token.chars().any(|c| c.is_control()) {
-            return Err(IpcError::invalid_request(
-                "invalid device_token: must not contain control characters",
-            ));
-        }
-        Ok(())
     }
 }
 

@@ -9,7 +9,8 @@ use ggclient_agent_storage::{ApiState, DevFallbackProtector, SecretProtector, St
 use ggclient_api::{
     AckRequest, ApiError, BranchInfo, DeviceApi, DeviceCommand, DeviceMeResponse, GameAssignment,
     GameInstallationRequest, GameInstallationResponse, HeartbeatRequest, HeartbeatResponse,
-    PcSnapshot, TenantInfo, WorkspaceGame, WorkspacePc, WorkspaceResponse,
+    PairRequest, PairResponse, PcSnapshot, TenantInfo, WorkspaceGame, WorkspacePc,
+    WorkspaceResponse,
 };
 use ggclient_ipc::{dispatch_request, IpcHandler, LaunchGameParams, Request, ShutdownController};
 use ggclient_updater::{ServiceRestarter, UpdateClient, UpdateSource};
@@ -133,6 +134,8 @@ struct FakeApi {
     heartbeat_queue: Mutex<VecDeque<Result<HeartbeatResponse, ApiError>>>,
     heartbeat_requests: Mutex<Vec<HeartbeatRequest>>,
     me_queue: Mutex<VecDeque<Result<DeviceMeResponse, ApiError>>>,
+    pair_queue: Mutex<VecDeque<Result<PairResponse, ApiError>>>,
+    pair_calls: Mutex<Vec<PairRequest>>,
     ack_queue: Mutex<VecDeque<Result<DeviceCommand, ApiError>>>,
     ack_calls: Mutex<Vec<(Uuid, AckRequest)>>,
     workspace_queue: Mutex<VecDeque<Result<WorkspaceResponse, ApiError>>>,
@@ -152,6 +155,14 @@ impl FakeApi {
 
     fn push_me(&self, result: Result<DeviceMeResponse, ApiError>) {
         self.me_queue.lock().unwrap().push_back(result);
+    }
+
+    fn push_pair(&self, result: Result<PairResponse, ApiError>) {
+        self.pair_queue.lock().unwrap().push_back(result);
+    }
+
+    fn pair_calls(&self) -> Vec<PairRequest> {
+        self.pair_calls.lock().unwrap().clone()
     }
 
     fn push_ack(&self, result: Result<DeviceCommand, ApiError>) {
@@ -210,6 +221,20 @@ impl DeviceApi for FakeApi {
             .unwrap_or_else(|| {
                 Err(ApiError::Network {
                     message: "fake me queue is empty".into(),
+                })
+            })
+    }
+
+    async fn pair(&self, request: PairRequest) -> Result<PairResponse, ApiError> {
+        self.calls.lock().unwrap().push("pair".into());
+        self.pair_calls.lock().unwrap().push(request);
+        self.pair_queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(ApiError::Config {
+                    message: "fake pair queue is empty".into(),
                 })
             })
     }
@@ -3323,7 +3348,22 @@ mod setup_tests {
         handler
             .setup_connect_workspace(&SetupConnectParams {
                 workspace_slug: slug.into(),
-                device_token: TOKEN.into(),
+                device_token: Some(TOKEN.into()),
+                pairing_code: None,
+            })
+            .await
+    }
+
+    async fn connect_with_pairing_code(
+        handler: &AgentIpcHandler,
+        slug: &str,
+        code: &str,
+    ) -> Result<ggclient_ipc::SetupConnectResult, IpcError> {
+        handler
+            .setup_connect_workspace(&SetupConnectParams {
+                workspace_slug: slug.into(),
+                device_token: None,
+                pairing_code: Some(code.into()),
             })
             .await
     }
@@ -3418,7 +3458,8 @@ mod setup_tests {
         let err = handler
             .setup_connect_workspace(&SetupConnectParams {
                 workspace_slug: "neon arcade".into(),
-                device_token: TOKEN.into(),
+                device_token: Some(TOKEN.into()),
+                pairing_code: None,
             })
             .await
             .unwrap_err();
@@ -3426,19 +3467,181 @@ mod setup_tests {
         let err = handler
             .setup_connect_workspace(&SetupConnectParams {
                 workspace_slug: "neon-arcade".into(),
-                device_token: "  ".into(),
+                device_token: Some("  ".into()),
+                pairing_code: None,
             })
             .await
             .unwrap_err();
         assert_eq!(err.code, "invalid_request");
-        assert!(!format!(
-            "{:?}",
+        let err = handler
+            .setup_connect_workspace(&SetupConnectParams {
+                workspace_slug: "neon-arcade".into(),
+                device_token: Some("ggdev_leaky".into()),
+                pairing_code: Some("123456".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        for params in [
             SetupConnectParams {
                 workspace_slug: "neon-arcade".into(),
-                device_token: "ggdev_leaky".into(),
-            }
-        )
-        .contains("ggdev_leaky"));
+                device_token: Some("ggdev_leaky".into()),
+                pairing_code: None,
+            },
+            SetupConnectParams {
+                workspace_slug: "neon-arcade".into(),
+                device_token: None,
+                pairing_code: Some("654321".into()),
+            },
+        ] {
+            let debug = format!("{params:?}");
+            assert!(!debug.contains("ggdev_leaky"));
+            assert!(!debug.contains("654321"));
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_connect_pairing_code_exchanges_for_token_then_validates_and_persists() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+
+        api.push_pair(Ok(PairResponse {
+            token: TOKEN.into(),
+        }));
+        api.push_me(Ok(make_me("available", 0, &[])));
+        let result = connect_with_pairing_code(&handler, "Neon-Arcade", "012345")
+            .await
+            .unwrap();
+        assert!(result.connected);
+        assert_eq!(result.workspace.name, "Neon Arcade");
+        assert_eq!(result.workspace.slug, "neon-arcade");
+        assert_eq!(result.station_name, "Real-PC-1");
+        assert_eq!(api.calls(), vec!["pair", "me"]);
+        let pair_calls = api.pair_calls();
+        assert_eq!(pair_calls.len(), 1);
+        assert_eq!(pair_calls[0].workspace_slug, "Neon-Arcade");
+        assert_eq!(pair_calls[0].code, "012345");
+        assert!(!format!("{:?}", pair_calls[0]).contains("012345"));
+        {
+            let guard = lock_store(&store);
+            assert!(guard.provisioning().unwrap().is_some());
+            assert_eq!(
+                guard.load_token(protector.as_ref()).unwrap(),
+                TOKEN.as_bytes()
+            );
+            let cache = guard.workspace_cache().unwrap().unwrap();
+            assert_eq!(cache.tenant_slug.as_deref(), Some("neon-arcade"));
+            assert_eq!(cache.tenant_name.as_deref(), Some("Neon Arcade"));
+            let journal = guard.journal_rows().unwrap();
+            assert!(journal
+                .iter()
+                .any(|j| j.event_type == "setup.workspace_connected"));
+            assert!(journal
+                .iter()
+                .all(|j| !j.details_json.contains(TOKEN) && !j.details_json.contains("012345")));
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_connect_pairing_failures_are_generic_and_never_persist() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let config = Arc::new(test_config(dir.path()));
+        let protector: Arc<dyn SecretProtector> = Arc::new(DevFallbackProtector::new());
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let api = FakeApi::new();
+        let handler = setup_handler(&store, &config, &protector, &clock, Some(api.clone()), true);
+
+        // Malformed pairing code is rejected before any API call.
+        for bad in ["12345", "12345a", " 123456", "1234567"] {
+            let err = connect_with_pairing_code(&handler, "neon-arcade", bad)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+            assert!(!err.message.contains(bad.trim()));
+        }
+        assert!(api.calls().is_empty());
+        assert!(api.pair_calls().is_empty());
+
+        // API rejection details are replaced with generic copy; the code,
+        // raw token and server message never leak or persist.
+        api.push_pair(Err(ApiError::Validation {
+            status: 422,
+            code: "invalid_pairing_code".into(),
+            message: "pairing code 012345 is expired for ggdev_top_secret".into(),
+        }));
+        let err = connect_with_pairing_code(&handler, "neon-arcade", "012345")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "workspace_connect_failed");
+        assert_eq!(err.message, "Workspace or device token is invalid.");
+        assert!(!err.message.contains("012345"));
+        assert!(!err.message.contains("ggdev_top_secret"));
+        assert!(!err.message.contains("expired"));
+        assert_eq!(api.calls(), vec!["pair"]);
+
+        // Invalid returned tokens are rejected without calling /device/me.
+        for bad_token in ["", "   ", "bad\ntoken"] {
+            api.push_pair(Ok(PairResponse {
+                token: bad_token.into(),
+            }));
+            let err = connect_with_pairing_code(&handler, "neon-arcade", "123456")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "workspace_connect_failed");
+            assert!(!err.message.contains("bad"));
+        }
+        assert_eq!(api.calls(), vec!["pair", "pair", "pair", "pair"]);
+
+        // A paired token still goes through /device/me and workspace matching;
+        // mismatch stores nothing.
+        let mut wrong_tenant = make_me("available", 0, &[]);
+        wrong_tenant.tenant.as_mut().unwrap().slug = "other-cafe".into();
+        api.push_pair(Ok(PairResponse {
+            token: TOKEN.into(),
+        }));
+        api.push_me(Ok(wrong_tenant));
+        let err = connect_with_pairing_code(&handler, "neon-arcade", "123456")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "workspace_connect_failed");
+        {
+            let guard = lock_store(&store);
+            assert!(guard.provisioning().unwrap().is_none());
+            assert!(!guard.token_path().exists());
+            assert!(guard.workspace_cache().unwrap().is_none());
+            assert!(guard.journal_rows().unwrap().is_empty());
+        }
+
+        // Rate limits stay retryable; forbidden pairing requests stay generic.
+        api.push_pair(Ok(PairResponse {
+            token: TOKEN.into(),
+        }));
+        api.push_me(Err(ApiError::RateLimited {
+            code: "rate_limited".into(),
+            message: "slow down for ggdev_top_secret".into(),
+            retry_after: None,
+        }));
+        let err = connect_with_pairing_code(&handler, "neon-arcade", "123456")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "rate_limited");
+        assert!(!err.message.contains("ggdev_top_secret"));
+        api.push_pair(Err(ApiError::Forbidden {
+            code: "forbidden".into(),
+            message: "code 123456 forbidden".into(),
+        }));
+        let err = connect_with_pairing_code(&handler, "neon-arcade", "123456")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "workspace_connect_failed");
+        assert!(!err.message.contains("123456"));
+        assert!(lock_store(&store).provisioning().unwrap().is_none());
     }
 
     #[tokio::test]

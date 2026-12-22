@@ -226,12 +226,15 @@ The Agent owns first-run setup state in SQLite schema v3 (`workspace_cache`,
 exposes five kiosk-only IPC methods (see `IPC_CONTRACT.md`):
 
 1. **Connect workspace** (`setup_connect_workspace`): the kiosk submits the
-   workspace slug + device token. The Agent validates via `GET /device/me`,
-   requires `tenant.slug` to match the slug case-insensitively, rejects
-   mismatch/invalid credentials with a generic `workspace_connect_failed`
-   without storing the token, and on success persists provisioning + encrypted
-   token through the existing `provision()` / secret protector, caching tenant
-   slug/name/branch. The café name is immediately available via `get_status`.
+   workspace slug plus a short-lived 6-digit pairing code (primary), with the
+   existing device token as a secondary fallback. For a pairing code the Agent
+   calls unauthenticated `POST /device/pair` with `{workspace_slug, code}`,
+   then uses the returned raw token for the same `GET /device/me` validation,
+   case-insensitive `tenant.slug` match and protected provisioning/caching
+   flow as the token fallback. Pairing failures map to generic
+   `workspace_connect_failed` errors without storing anything; pairing codes and
+   tokens are never logged, journaled or echoed. The café name is immediately
+   available via `get_status`.
 2. **Game paths** (`get_setup_games`, `setup_set_game_path`): when connected
    the Agent fetches `GET /device/workspace` (caching panel metadata); enabled
    panel games are shown with `path_added` when an effective executable path
@@ -259,7 +262,7 @@ name from `get_status.workspace_name` (no logo tile or image).
 - React/TS frontend talks **only** to Tauri commands implemented in `src-tauri` (`login_customer`, `logout_customer`, `refresh_customer`, `get_agent_status`, `list_games`, `launch_game`, `get_setup_state`, `get_setup_games`, `setup_connect_workspace`, `setup_set_game_path`, `setup_complete`, `staff_unlock`, `superadmin_unlock`, `staff_lock`, `get_lockdown_status`); those commands are the only ones in the Tauri capability allowlist. No Tauri shell plugin, no arbitrary fs access, strict CSP, no remote content.
 - **Startup phases** `booting | setup | login | home`: startup calls `get_setup_state` and routes to the `SetupWizard` when `needs_setup`, else to login. Browser previews: `?preview=setup` (wizard), `?preview=home` (seeded home session, unchanged), default (login).
 - **Window mode:** the main window starts normal/windowed (decorations, resizable, taskbar, closable) so first-run setup can be configured. `WindowModeState` in the Tauri shell applies locked kiosk presentation (fullscreen, no decorations, non-resizable, skip-taskbar, always-on-top) monotonically only when `setup_completed && !needs_setup`; it syncs from `get_setup_state`, `setup_complete` and `get_agent_status`, with a 3 s background `get_setup_state` poll for the startup race before the service responds. `on_window_event` prevents close only in kiosk mode; transient agent errors after setup cannot reopen or unlock the window.
-- **Setup wizard:** Step 1 connects the workspace (slug + password-style device token, inline validation, helper copy pointing to GGDesk Panel, success shows café name); Step 2 lists panel/local/default games as cards with artwork/description and a `Path added` or `Add path` badge, inline executable path input + Save with inline errors, and a `Finish setup` primary action disabled until at least one path is added. Neutral white/grey/black chrome; red only for genuine errors; designed to fit 1270×715 and 960×600 without page overflow.
+- **Setup wizard:** Step 1 connects the workspace with slug + numeric 6-digit pairing code (primary), inline validation, helper copy pointing to GGDesk Panel, and a secondary **Use device token instead** toggle revealing the existing password-style device token fallback; success shows café name. Step 2 lists panel/local/default games as cards with artwork/description and a `Path added` or `Add path` badge, inline executable path input + Save with inline errors, and a `Finish setup` primary action disabled until at least one path is added. Neutral white/grey/black chrome; red only for genuine errors; designed to fit 1270×715 and 960×600 without page overflow.
 - **Simplified customer login:** sign-in form only (username/email + password + Sign in, inline errors) on a plain dark background, with a small muted **Super admin login** link under Sign in (opens the password-only `SuperAdminDialog`) and a very subtle Staff pill opening the staff maintenance dialog. Super admin success follows the same maintenance overlay path as staff unlock; the password is set in GGDesk Panel, never locally, and is never stored or logged. No marketing hero, artwork panels or brand clutter.
 - **Home:** top bar shows the café name as plain text from agent `workspace_name` (gracefully truncated; fallback `GGDesk Station`), station pill, wallet/profile/logout and Staff pill. Library comes only from `list_games`; when empty it shows “No games configured yet, ask staff to add a game path in setup”.
 - Customer auth: username/password via existing `POST /auth/customer/login` (password held in memory only, never persisted; token likewise in memory / OS-protected storage if caching is ever needed). QR/PIN is an extension point for a future API credential type — not built against a nonexistent endpoint.
@@ -272,7 +275,7 @@ name from `get_status.workspace_name` (no logo tile or image).
 2. Reserved time is never released while a game the customer can still access is running (stop → confirm exit → end session).
 3. Offline: an already-authorised session may continue only within its locally recorded reserved allowance (Phase 5 design, `LOCAL_STATE.md` §6); no new logins/spending/credits offline; queued events reconcile idempotently using server timestamps.
 4. Customers cannot bypass enforcement by closing the kiosk: the Agent monitors processes independently and holds the session state; kiosk restart reattaches to Agent state (Phase 3/5).
-5. Secrets: device token DPAPI-only at rest (machine-scoped, with the protected state-directory DACL as the access boundary); customer and staff passwords never persisted, logged, journaled or audited; the kiosk account password is generated via OS RNG and exists only transiently and as the LSA `DefaultPassword` secret; nothing secret in logs, SQLite plaintext, crash dumps or IPC.
+5. Secrets: device token DPAPI-only at rest (machine-scoped, with the protected state-directory DACL as the access boundary); pairing codes are exchanged once without auth and never stored or logged; customer and staff passwords never persisted, logged, journaled or audited; the kiosk account password is generated via OS RNG and exists only transiently and as the LSA `DefaultPassword` secret; nothing secret in logs, SQLite plaintext, crash dumps or IPC.
 6. Every IPC/API command is validated against an allowlist with typed parameters; unknown → rejected/acked-failed, never executed.
 
 ## 6. Repository layout (Cargo workspace)

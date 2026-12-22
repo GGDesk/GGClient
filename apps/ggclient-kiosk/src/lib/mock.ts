@@ -5,6 +5,8 @@ import type {
   LockdownStatus,
   MaintenanceState,
   PcStatus,
+  SetupConnectArgs,
+  SetupConnectResult,
   SetupGame,
   SetupGamesResult,
   SetupState,
@@ -286,19 +288,30 @@ export class MockBackend {
     return { games: this.setupGames() };
   }
 
-  async setup_connect_workspace(args: { workspace_slug: string; device_token: string }): Promise<{
-    connected: boolean;
-    workspace: { name: string; slug: string };
-    station_name: string;
-  }> {
+  async setup_connect_workspace(args: SetupConnectArgs): Promise<SetupConnectResult> {
     await wait(620);
     const slug = args.workspace_slug.trim();
-    const token = args.device_token.trim();
-    if (!SETUP_SLUG_PATTERN.test(slug) || !token || token.length > 4096) {
-      throw { code: "invalid_request", message: "Check the workspace slug and device token." };
+    const hasToken = typeof args.device_token === "string";
+    const hasCode = typeof args.pairing_code === "string";
+    if (hasToken === hasCode || !SETUP_SLUG_PATTERN.test(slug)) {
+      throw { code: "invalid_request", message: "Check the workspace slug and connection details." };
     }
-    if (token.length < 8 || token.toLowerCase() === "invalid-token") {
-      throw { code: "workspace_connect_failed", message: "Workspace or device token is invalid." };
+    if (hasCode) {
+      const code = args.pairing_code ?? "";
+      if (!/^[0-9]{6}$/.test(code)) {
+        throw { code: "invalid_request", message: "Enter the 6-digit pairing code." };
+      }
+      if (code === "000000") {
+        throw { code: "workspace_connect_failed", message: "Workspace or pairing code is invalid." };
+      }
+    } else {
+      const token = (args.device_token ?? "").trim();
+      if (!token || token.length > 4096) {
+        throw { code: "invalid_request", message: "Check the workspace slug and device token." };
+      }
+      if (token.length < 8 || token.toLowerCase() === "invalid-token") {
+        throw { code: "workspace_connect_failed", message: "Workspace or device token is invalid." };
+      }
     }
     const normalizedSlug = slug.toLowerCase();
     this.setupWorkspace = { slug: normalizedSlug, name: SEEDED_CAFE_NAME };

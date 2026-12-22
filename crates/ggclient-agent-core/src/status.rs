@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 
 use ggclient_agent_storage::{LocalGameInput, SecretProtector, WorkspaceGameInput};
-use ggclient_api::{ApiError, DeviceApi, GameInstallationRequest, HttpDeviceApi};
+use ggclient_api::{ApiError, DeviceApi, GameInstallationRequest, HttpDeviceApi, PairRequest};
 use ggclient_ipc::{
     CheckForUpdatesResult, EndMaintenanceResult, GameHealth, GameSummary, GetLockdownStatusResult,
     GetStatusResult, IpcError, IpcHandler, JournalSink, LaunchGameParams, LaunchGameResult,
@@ -744,14 +744,50 @@ impl IpcHandler for AgentIpcHandler {
     ) -> Result<SetupConnectResult, IpcError> {
         params.validate()?;
         let slug = params.workspace_slug.trim();
-        let token = params.device_token.trim();
-        let api: Arc<dyn DeviceApi> = match &self.api {
-            Some(api) => Arc::clone(api),
-            None => Arc::new(
-                HttpDeviceApi::new(&self.config.api_base_url, token)
-                    .map_err(map_connect_api_error)?,
-            ),
-        };
+        let (token, api): (String, Arc<dyn DeviceApi>) =
+            if let Some(code) = params.pairing_code.as_deref() {
+                let pairing_api: Arc<dyn DeviceApi> = match &self.api {
+                    Some(api) => Arc::clone(api),
+                    None => Arc::new(
+                        HttpDeviceApi::new_unauthenticated(&self.config.api_base_url)
+                            .map_err(map_connect_api_error)?,
+                    ),
+                };
+                let pair = pairing_api
+                    .pair(PairRequest {
+                        workspace_slug: slug.to_string(),
+                        code: code.to_string(),
+                    })
+                    .await
+                    .map_err(map_connect_api_error)?;
+                let token = pair.token.trim().to_string();
+                if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_control) {
+                    return Err(connect_invalid());
+                }
+                let api: Arc<dyn DeviceApi> = match &self.api {
+                    Some(api) => Arc::clone(api),
+                    None => Arc::new(
+                        HttpDeviceApi::new(&self.config.api_base_url, &token)
+                            .map_err(map_connect_api_error)?,
+                    ),
+                };
+                (token, api)
+            } else {
+                let token = params
+                    .device_token
+                    .as_deref()
+                    .ok_or_else(connect_invalid)?
+                    .trim()
+                    .to_string();
+                let api: Arc<dyn DeviceApi> = match &self.api {
+                    Some(api) => Arc::clone(api),
+                    None => Arc::new(
+                        HttpDeviceApi::new(&self.config.api_base_url, &token)
+                            .map_err(map_connect_api_error)?,
+                    ),
+                };
+                (token, api)
+            };
         let me = api.me().await.map_err(map_connect_api_error)?;
         let tenant = me.tenant.as_ref().ok_or_else(connect_invalid)?;
         let tenant_slug = tenant.slug.trim();

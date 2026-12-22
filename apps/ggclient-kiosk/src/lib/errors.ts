@@ -169,6 +169,12 @@ const SETUP_ERROR_COPY: Record<string, string> = {
 };
 
 /** Maps first-run setup failures to plain inline copy (never raw agent text). */
-export function describeSetupError(error: CommandError): string {
+export function describeSetupError(
+  error: CommandError,
+  connectMode?: "pairing_code" | "device_token",
+): string {
+  if (connectMode === "pairing_code" && error.code === "workspace_connect_failed") {
+    return "Workspace or pairing code is invalid.";
+  }
   return SETUP_ERROR_COPY[error.code] ?? "Setup couldn't complete that step. Check the details and try again.";
 }

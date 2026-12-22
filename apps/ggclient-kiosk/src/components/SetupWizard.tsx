@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type {
   KioskBackend,
+  SetupConnectArgs,
   SetupGame,
   SetupSetGamePathResult,
   SetupState,
@@ -18,6 +19,7 @@ interface SetupWizardProps {
 }
 
 const SETUP_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const SETUP_PAIRING_CODE_PATTERN = /^[0-9]{6}$/;
 
 function workspaceLabel(workspace: SetupWorkspaceInfo | null): string {
   const name = workspace?.name?.trim();
@@ -36,13 +38,17 @@ export function SetupWizard({ backend, initialState, onComplete }: SetupWizardPr
   const [completing, setCompleting] = useState(false);
   const [completeError, setCompleteError] = useState<string | null>(null);
 
-  // Step 1 form state.
+  // Step 1 form state. Pairing code is the primary path; the device token
+  // fallback remains available behind a secondary toggle.
   const [slug, setSlug] = useState("");
+  const [pairingCode, setPairingCode] = useState("");
+  const [useDeviceToken, setUseDeviceToken] = useState(false);
   const [token, setToken] = useState("");
   const [showToken, setShowToken] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const slugRef = useRef<HTMLInputElement>(null);
+  const pairingCodeRef = useRef<HTMLInputElement>(null);
   const tokenRef = useRef<HTMLInputElement>(null);
 
   const mountedRef = useRef(true);
@@ -75,13 +81,25 @@ export function SetupWizard({ backend, initialState, onComplete }: SetupWizardPr
     }
   }, [connectedInitially, loadGames]);
 
+  function handleToggleConnectMode() {
+    if (connecting) return;
+    const nextUsesToken = !useDeviceToken;
+    setUseDeviceToken(nextUsesToken);
+    setConnectError(null);
+    if (nextUsesToken) {
+      setPairingCode("");
+    } else {
+      setToken("");
+      setShowToken(false);
+    }
+  }
+
   async function handleConnect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (connecting) return;
     setConnectError(null);
 
     const cleanSlug = slug.trim();
-    const cleanToken = token.trim();
     if (!cleanSlug) {
       setConnectError("Enter the workspace slug from your GGDesk workspace.");
       slugRef.current?.focus();
@@ -92,20 +110,37 @@ export function SetupWizard({ backend, initialState, onComplete }: SetupWizardPr
       slugRef.current?.focus();
       return;
     }
-    if (!cleanToken) {
-      setConnectError("Enter the device token from GGDesk Panel.");
-      tokenRef.current?.focus();
-      return;
+
+    let args: SetupConnectArgs;
+    if (useDeviceToken) {
+      const cleanToken = token.trim();
+      if (!cleanToken) {
+        setConnectError("Enter the device token from GGDesk Panel.");
+        tokenRef.current?.focus();
+        return;
+      }
+      args = { workspace_slug: cleanSlug, device_token: cleanToken };
+    } else {
+      const cleanCode = pairingCode.trim();
+      if (!cleanCode) {
+        setConnectError("Enter the 6-digit pairing code from GGDesk Panel.");
+        pairingCodeRef.current?.focus();
+        return;
+      }
+      if (!SETUP_PAIRING_CODE_PATTERN.test(cleanCode)) {
+        setConnectError("Enter all 6 digits of the pairing code.");
+        pairingCodeRef.current?.focus();
+        return;
+      }
+      args = { workspace_slug: cleanSlug, pairing_code: cleanCode };
     }
 
     setConnecting(true);
     try {
-      const result = await backend.setup_connect_workspace({
-        workspace_slug: cleanSlug,
-        device_token: cleanToken,
-      });
+      const result = await backend.setup_connect_workspace(args);
       if (!mountedRef.current) return;
       setWorkspace(result.workspace);
+      setPairingCode("");
       setToken("");
       setShowToken(false);
       setGames([]);
@@ -115,9 +150,19 @@ export function SetupWizard({ backend, initialState, onComplete }: SetupWizardPr
       void loadGames();
     } catch (raw) {
       if (!mountedRef.current) return;
-      setConnectError(describeSetupError(toCommandError(raw)));
-      setToken("");
-      tokenRef.current?.focus();
+      setConnectError(
+        describeSetupError(
+          toCommandError(raw),
+          useDeviceToken ? "device_token" : "pairing_code",
+        ),
+      );
+      if (useDeviceToken) {
+        setToken("");
+        tokenRef.current?.focus();
+      } else {
+        setPairingCode("");
+        pairingCodeRef.current?.focus();
+      }
     } finally {
       if (mountedRef.current) setConnecting(false);
     }
@@ -203,7 +248,9 @@ export function SetupWizard({ backend, initialState, onComplete }: SetupWizardPr
           <main className="setup-main setup-main--connect">
             <form className="setup-panel" onSubmit={handleConnect} noValidate aria-busy={connecting}>
               <p className="setup-intro">
-                Enter the workspace slug and device token from GGDesk Panel to link this station to your café.
+                {useDeviceToken
+                  ? "Enter the workspace slug and device token from GGDesk Panel to link this station to your café."
+                  : "Enter the workspace slug and 6-digit pairing code from GGDesk Panel to link this station to your café."}
               </p>
 
               <div className="setup-field">
@@ -237,49 +284,95 @@ export function SetupWizard({ backend, initialState, onComplete }: SetupWizardPr
                 </p>
               </div>
 
-              <div className="setup-field">
-                <label className="setup-label" htmlFor="setup-token">
-                  Device token
-                </label>
-                <div className="setup-input-wrap">
+              {useDeviceToken ? (
+                <div className="setup-field">
+                  <label className="setup-label" htmlFor="setup-token">
+                    Device token
+                  </label>
+                  <div className="setup-input-wrap">
+                    <input
+                      id="setup-token"
+                      ref={tokenRef}
+                      className="setup-input setup-input--password"
+                      type={showToken ? "text" : "password"}
+                      name="device_token"
+                      placeholder="Paste the device token"
+                      value={token}
+                      onChange={(event) => {
+                        setToken(event.target.value);
+                        if (connectError) setConnectError(null);
+                      }}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      maxLength={4096}
+                      disabled={connecting}
+                      aria-invalid={connectError ? true : undefined}
+                      aria-describedby="setup-token-help"
+                    />
+                    <button
+                      type="button"
+                      className="setup-input-toggle"
+                      onClick={() => setShowToken((visible) => !visible)}
+                      aria-label={showToken ? "Hide device token" : "Show device token"}
+                      aria-pressed={showToken}
+                      aria-controls="setup-token"
+                      title={showToken ? "Hide device token" : "Show device token"}
+                      disabled={connecting}
+                    >
+                      {showToken ? <EyeOffIcon /> : <EyeIcon />}
+                    </button>
+                  </div>
+                  <p id="setup-token-help" className="setup-help">
+                    In GGDesk Panel, open Devices, select this PC and copy its device token. It is stored securely on
+                    this PC and never shown again.
+                  </p>
+                </div>
+              ) : (
+                <div className="setup-field">
+                  <label className="setup-label" htmlFor="setup-pairing-code">
+                    Pairing code
+                  </label>
                   <input
-                    id="setup-token"
-                    ref={tokenRef}
-                    className="setup-input setup-input--password"
-                    type={showToken ? "text" : "password"}
-                    name="device_token"
-                    placeholder="Paste the device token"
-                    value={token}
+                    id="setup-pairing-code"
+                    ref={pairingCodeRef}
+                    className="setup-input setup-input--code"
+                    type="text"
+                    name="pairing_code"
+                    inputMode="numeric"
+                    pattern="[0-9]{6}"
+                    placeholder="6-digit code"
+                    value={pairingCode}
                     onChange={(event) => {
-                      setToken(event.target.value);
+                      setPairingCode(event.target.value.replace(/[^0-9]/g, "").slice(0, 6));
                       if (connectError) setConnectError(null);
                     }}
                     autoComplete="off"
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
-                    maxLength={4096}
+                    maxLength={6}
                     disabled={connecting}
                     aria-invalid={connectError ? true : undefined}
-                    aria-describedby="setup-token-help"
+                    aria-describedby="setup-pairing-code-help"
                   />
-                  <button
-                    type="button"
-                    className="setup-input-toggle"
-                    onClick={() => setShowToken((visible) => !visible)}
-                    aria-label={showToken ? "Hide device token" : "Show device token"}
-                    aria-pressed={showToken}
-                    aria-controls="setup-token"
-                    title={showToken ? "Hide device token" : "Show device token"}
-                    disabled={connecting}
-                  >
-                    {showToken ? <EyeOffIcon /> : <EyeIcon />}
-                  </button>
+                  <p id="setup-pairing-code-help" className="setup-help">
+                    In GGDesk Panel, open Devices, select this PC and generate a pairing code. It expires shortly and
+                    works once.
+                  </p>
                 </div>
-                <p id="setup-token-help" className="setup-help">
-                  In GGDesk Panel, open Devices, select this PC and copy its device token. It is stored securely on
-                  this PC and never shown again.
-                </p>
+              )}
+
+              <div className="setup-mode-switch">
+                <button
+                  type="button"
+                  className="setup-mode-toggle"
+                  onClick={handleToggleConnectMode}
+                  disabled={connecting}
+                >
+                  {useDeviceToken ? "Use pairing code instead" : "Use device token instead"}
+                </button>
               </div>
 
               {connectError ? (

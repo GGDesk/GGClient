@@ -1094,7 +1094,15 @@ async fn setup_methods_are_kiosk_only_and_validate_params_before_dispatch() {
     assert!(connected.ok, "{:?}", connected.error);
     assert_eq!(connected.result.unwrap()["connected"], true);
 
-    // Invalid project/slug/token values are rejected without echoing the token.
+    let paired = call(
+        "setup_connect_workspace",
+        json!({"workspace_slug": "neon-arcade", "pairing_code": "012345"}),
+    )
+    .await;
+    assert!(paired.ok, "{:?}", paired.error);
+    assert_eq!(paired.result.unwrap()["connected"], true);
+
+    // Invalid slug/token values are rejected without echoing the token.
     for (slug, token) in [
         ("", "ggdev_secret"),
         ("neon arcade", "ggdev_secret"),
@@ -1112,12 +1120,64 @@ async fn setup_methods_are_kiosk_only_and_validate_params_before_dispatch() {
         assert_eq!(err.code, "invalid_request");
         assert!(!err.message.contains("ggdev_secret"));
     }
-    // Params Debug never prints the device token.
+
+    // Pairing codes must be exactly six ASCII digits and never echoed.
+    for bad in [
+        "",
+        "12345",
+        "1234567",
+        "12345a",
+        " 123456",
+        "123456 ",
+        "１２３４５６",
+        "12345\n",
+    ] {
+        let resp = call(
+            "setup_connect_workspace",
+            json!({"workspace_slug": "neon-arcade", "pairing_code": bad}),
+        )
+        .await;
+        assert!(!resp.ok, "pairing code {bad:?} unexpectedly accepted");
+        let err = resp.error.unwrap();
+        assert_eq!(err.code, "invalid_request");
+        if !bad.trim().is_empty() {
+            assert!(!err.message.contains(bad));
+        }
+    }
+
+    // Exactly one credential form is required; ambiguous/missing/unknown
+    // fields are rejected without echoing either secret.
+    for bad in [
+        json!({"workspace_slug": "neon-arcade"}),
+        json!({"workspace_slug": "neon-arcade", "device_token": null, "pairing_code": null}),
+        json!({"workspace_slug": "neon-arcade", "device_token": "ggdev_secret", "pairing_code": "123456"}),
+        json!({"workspace_slug": "neon-arcade", "pairing_code": 123456}),
+        json!({"workspace_slug": "neon-arcade", "pairing_code": "123456", "extra": true}),
+    ] {
+        let resp = call("setup_connect_workspace", bad.clone()).await;
+        assert!(!resp.ok, "bad params {bad:?} unexpectedly accepted");
+        let err = resp.error.unwrap();
+        assert_eq!(err.code, "invalid_request");
+        assert!(!err.message.contains("ggdev_secret"));
+        assert!(!err.message.contains("123456"));
+    }
+    // Params Debug never prints either secret.
     let params = SetupConnectParams {
         workspace_slug: "neon-arcade".into(),
-        device_token: "ggdev_top_secret".into(),
+        device_token: Some("ggdev_top_secret".into()),
+        pairing_code: None,
     };
-    assert!(!format!("{params:?}").contains("ggdev_top_secret"));
+    let debug = format!("{params:?}");
+    assert!(!debug.contains("ggdev_top_secret"));
+    assert!(debug.contains("redacted"));
+    let pair_params = SetupConnectParams {
+        workspace_slug: "neon-arcade".into(),
+        device_token: None,
+        pairing_code: Some("654321".into()),
+    };
+    let debug = format!("{pair_params:?}");
+    assert!(!debug.contains("654321"));
+    assert!(debug.contains("redacted"));
 
     // Path validation: valid absolute forms accepted, bad forms rejected
     // before the handler runs and without echoing the supplied path.

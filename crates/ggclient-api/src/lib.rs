@@ -199,6 +199,37 @@ pub struct WorkspaceResponse {
     pub games: Vec<WorkspaceGame>,
 }
 
+/// Request body for `POST /device/pair`. `Debug` never prints the pairing code.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairRequest {
+    pub workspace_slug: String,
+    pub code: String,
+}
+
+impl fmt::Debug for PairRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairRequest")
+            .field("workspace_slug", &self.workspace_slug)
+            .field("code", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Response from `POST /device/pair`. Extra fields are ignored; `token` is
+/// required. `Debug` never prints the returned raw device token.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairResponse {
+    pub token: String,
+}
+
+impl fmt::Debug for PairResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairResponse")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Request body for `PUT /device/games/{game_id}/installation`. `Debug` never
 /// prints the executable path or working directory.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -465,6 +496,7 @@ fn map_error_response(
     let retry_after = header_retry_after(headers);
     match status.as_u16() {
         401 => ApiError::Unauthorized { code, message },
+        403 => ApiError::Forbidden { code, message },
         404 => ApiError::NotFound { code, message },
         429 => ApiError::RateLimited {
             code,
@@ -549,6 +581,15 @@ pub trait DeviceApi: Send + Sync {
         request: AckRequest,
     ) -> Result<DeviceCommand, ApiError>;
 
+    /// Exchanges a one-time pairing code for a raw device token via
+    /// `POST /device/pair` without a device-token header. Default rejects so
+    /// existing test fakes remain source-compatible.
+    async fn pair(&self, _request: PairRequest) -> Result<PairResponse, ApiError> {
+        Err(ApiError::Config {
+            message: "pair is not supported by this API client".to_string(),
+        })
+    }
+
     /// Authorizes an audited staff maintenance window. Default rejects so
     /// existing test fakes remain source-compatible.
     async fn staff_unlock(
@@ -603,6 +644,7 @@ pub trait DeviceApi: Send + Sync {
 pub struct HttpDeviceApi {
     client: reqwest::Client,
     base_url: String,
+    token_header: Option<HeaderValue>,
 }
 
 impl fmt::Debug for HttpDeviceApi {
@@ -615,9 +657,19 @@ impl fmt::Debug for HttpDeviceApi {
 }
 
 impl HttpDeviceApi {
-    /// Creates a client. `base_url` may be either `http://host:port` or include
-    /// the `/api/v1` suffix.
+    /// Creates an authenticated client. `base_url` may be either
+    /// `http://host:port` or include the `/api/v1` suffix.
     pub fn new(base_url: &str, token: &str) -> Result<Self, ApiError> {
+        Self::build(base_url, Some(token))
+    }
+
+    /// Creates a tokenless client for the one-time pairing exchange only.
+    /// Regular device API calls reject when no device token is attached.
+    pub fn new_unauthenticated(base_url: &str) -> Result<Self, ApiError> {
+        Self::build(base_url, None)
+    }
+
+    fn build(base_url: &str, token: Option<&str>) -> Result<Self, ApiError> {
         let trimmed = base_url.trim().trim_end_matches('/');
         let parsed = Url::parse(trimmed).map_err(|e| ApiError::Config {
             message: format!("invalid API base URL: {e}"),
@@ -632,19 +684,24 @@ impl HttpDeviceApi {
                 message: "API base URL must include a host".to_string(),
             });
         }
-        let token = token.trim();
-        if token.is_empty() {
-            return Err(ApiError::Config {
-                message: "device token must not be empty".to_string(),
-            });
-        }
-        let mut token_header = HeaderValue::from_str(token).map_err(|_| ApiError::Config {
-            message: "device token contains invalid characters".to_string(),
-        })?;
-        token_header.set_sensitive(true);
+        let token_header = match token {
+            Some(token) => {
+                let token = token.trim();
+                if token.is_empty() {
+                    return Err(ApiError::Config {
+                        message: "device token must not be empty".to_string(),
+                    });
+                }
+                let mut header = HeaderValue::from_str(token).map_err(|_| ApiError::Config {
+                    message: "device token contains invalid characters".to_string(),
+                })?;
+                header.set_sensitive(true);
+                Some(header)
+            }
+            None => None,
+        };
 
         let mut headers = HeaderMap::new();
-        headers.insert(DEVICE_TOKEN_HEADER, token_header);
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
         let client = reqwest::Client::builder()
@@ -660,6 +717,7 @@ impl HttpDeviceApi {
         Ok(Self {
             client,
             base_url: trimmed.to_string(),
+            token_header,
         })
     }
 
@@ -671,16 +729,28 @@ impl HttpDeviceApi {
         }
     }
 
+    fn authenticated_request(
+        &self,
+        method: reqwest::Method,
+        url: String,
+    ) -> Result<reqwest::RequestBuilder, ApiError> {
+        let token = self.token_header.as_ref().ok_or_else(|| ApiError::Config {
+            message: "device token is required for this request".to_string(),
+        })?;
+        Ok(self
+            .client
+            .request(method, &url)
+            .header(DEVICE_TOKEN_HEADER, token.clone())
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json")))
+    }
+
     async fn send_json<B: Serialize, R: for<'de> Deserialize<'de>>(
         &self,
         method: reqwest::Method,
         url: String,
         body: Option<&B>,
     ) -> Result<R, ApiError> {
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut req = self.authenticated_request(method, url)?;
         if let Some(body) = body {
             let encoded = serde_json::to_vec(body).map_err(|e| ApiError::InvalidResponse {
                 message: e.to_string(),
@@ -712,9 +782,7 @@ impl HttpDeviceApi {
             message: e.to_string(),
         })?;
         let req = self
-            .client
-            .post(&url)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .authenticated_request(reqwest::Method::POST, url)?
             .timeout(STAFF_UNLOCK_TIMEOUT)
             .body(encoded);
         let resp = req.send().await.map_err(|e| ApiError::Unavailable {
@@ -766,6 +834,42 @@ impl DeviceApi for HttpDeviceApi {
             Some(&request),
         )
         .await
+    }
+
+    async fn pair(&self, request: PairRequest) -> Result<PairResponse, ApiError> {
+        let url = self.device_url("pair");
+        let encoded = serde_json::to_vec(&request).map_err(|e| ApiError::InvalidResponse {
+            message: e.to_string(),
+        })?;
+        // Deliberately bypass `authenticated_request`: pairing carries no
+        // device token and must never attach X-Device-Token.
+        let req = self
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(encoded);
+        let resp = req.send().await.map_err(|e| ApiError::Network {
+            message: strip_url(&e.to_string()),
+        })?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.bytes().await.map_err(|e| ApiError::Network {
+            message: strip_url(&e.to_string()),
+        })?;
+        if !status.is_success() {
+            return Err(map_error_response(status, &headers, &bytes));
+        }
+        let parsed: PairResponse =
+            serde_json::from_slice(&bytes).map_err(|e| ApiError::InvalidResponse {
+                message: e.to_string(),
+            })?;
+        let token = parsed.token.trim();
+        if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_control) {
+            return Err(ApiError::InvalidResponse {
+                message: "pair response token is invalid".to_string(),
+            });
+        }
+        Ok(parsed)
     }
 
     async fn staff_unlock(
@@ -1023,6 +1127,108 @@ mod tests {
         assert_eq!(captured[0].token.as_deref(), Some("ggdev_secret_token"));
         let body: Value = serde_json::from_str(&captured[0].body).unwrap();
         assert_eq!(body["agent_version"], "0.1.0");
+    }
+
+    #[tokio::test]
+    async fn pair_posts_without_auth_token_and_requires_token_field() {
+        let (server, api) = api_with(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                r#"{"token":"ggdev_paired_raw_token","pc":{"id":"11111111-1111-4111-8111-111111111111","name":"Station 04","tenant_id":"22222222-2222-4222-8222-222222222222","branch_id":"33333333-3333-4333-8333-333333333333"},"workspace":{"slug":"neon-arcade","name":"Neon Arcade"},"extra":true}"#
+                    .to_string(),
+            )
+        }));
+        let request = PairRequest {
+            workspace_slug: "neon-arcade".into(),
+            code: "123456".into(),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("123456"));
+        assert!(debug.contains("redacted"));
+        let response = api.pair(request).await.expect("pair");
+        assert_eq!(response.token, "ggdev_paired_raw_token");
+        assert!(!format!("{response:?}").contains("ggdev_paired_raw_token"));
+        {
+            let captured = server.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].method, "POST");
+            assert_eq!(captured[0].path, "/api/v1/device/pair");
+            // Pairing must never attach X-Device-Token, even on an
+            // otherwise-authenticated client.
+            assert_eq!(captured[0].token, None);
+            let body: Value = serde_json::from_str(&captured[0].body).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({"workspace_slug":"neon-arcade","code":"123456"})
+            );
+        }
+
+        // A tokenless client accepts a base URL that already ends in /api/v1.
+        let server = StubServer::start(Box::new(|_req| {
+            (
+                200,
+                vec![],
+                r#"{"token":"ggdev_paired_suffix_token"}"#.to_string(),
+            )
+        }));
+        let api = HttpDeviceApi::new_unauthenticated(&format!("{}/api/v1/", server.base_url()))
+            .expect("pairing api");
+        let response = api
+            .pair(PairRequest {
+                workspace_slug: "neon-arcade".into(),
+                code: "012345".into(),
+            })
+            .await
+            .expect("pair with suffix");
+        assert_eq!(response.token, "ggdev_paired_suffix_token");
+        {
+            let captured = server.captured.lock().unwrap();
+            assert_eq!(captured[0].path, "/api/v1/device/pair");
+            assert_eq!(captured[0].token, None);
+        }
+
+        // The response must contain a usable token; extra fields are tolerated.
+        for bad in [
+            r#"{"pc":{},"workspace":{}}"#,
+            r#"{"token":"   "}"#,
+            r#"{"token":"bad\ntoken"}"#,
+        ] {
+            let body = bad.to_string();
+            let (_server, _api) = api_with(Box::new(move |_| (200, vec![], body.clone())));
+            let api = HttpDeviceApi::new_unauthenticated(&_server.base_url()).unwrap();
+            let err = api
+                .pair(PairRequest {
+                    workspace_slug: "neon-arcade".into(),
+                    code: "123456".into(),
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ApiError::InvalidResponse { .. }),
+                "unexpected error for {bad}: {err:?}"
+            );
+            assert!(!err.to_string().contains("123456"));
+            assert!(!err.to_string().contains("bad\ntoken"));
+        }
+
+        // HTTP contract errors retain their typed code for the agent to map
+        // to generic user-facing failures.
+        let (_server, api) = api_with(Box::new(|_| {
+            (
+                403,
+                vec![],
+                r#"{"error":{"code":"forbidden","message":"Code expired"}}"#.to_string(),
+            )
+        }));
+        let err = api
+            .pair(PairRequest {
+                workspace_slug: "neon-arcade".into(),
+                code: "123456".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Forbidden { ref code, .. } if code == "forbidden"));
     }
 
     #[tokio::test]

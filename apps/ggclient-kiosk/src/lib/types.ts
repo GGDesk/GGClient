@@ -131,7 +131,9 @@ export interface SetupGamesResult {
 
 export interface SetupConnectArgs {
   workspace_slug: string;
-  device_token: string;
+  /** Supply exactly one of pairing_code or device_token. */
+  pairing_code?: string;
+  device_token?: string;
 }
 
 export interface SetupConnectResult {

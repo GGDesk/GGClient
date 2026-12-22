@@ -1097,6 +1097,42 @@ fn validate_setup_token(raw: &str) -> Result<String, CommandError> {
     Ok(trimmed.to_string())
 }
 
+fn validate_setup_pairing_code(raw: &str) -> Result<String, CommandError> {
+    if raw.len() != 6 || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(setup_invalid_request());
+    }
+    Ok(raw.to_string())
+}
+
+fn build_setup_connect_params(
+    workspace_slug: &str,
+    device_token: Option<&str>,
+    pairing_code: Option<&str>,
+) -> Result<Value, CommandError> {
+    let slug = validate_setup_slug(workspace_slug)?;
+    match (device_token, pairing_code) {
+        (Some(token), None) => {
+            let token = validate_setup_token(token)?;
+            let params = json!({
+                "workspace_slug": slug,
+                "device_token": token,
+            });
+            drop(token);
+            Ok(params)
+        }
+        (None, Some(code)) => {
+            let code = validate_setup_pairing_code(code)?;
+            let params = json!({
+                "workspace_slug": slug,
+                "pairing_code": code,
+            });
+            drop(code);
+            Ok(params)
+        }
+        _ => Err(setup_invalid_request()),
+    }
+}
+
 fn validate_setup_game_id(raw: &str) -> Result<String, CommandError> {
     let trimmed = raw.trim();
     let invalid = trimmed.is_empty()
@@ -1524,16 +1560,17 @@ async fn get_setup_games() -> Result<SetupGames, CommandError> {
 #[tauri::command(rename_all = "snake_case")]
 async fn setup_connect_workspace(
     workspace_slug: String,
-    device_token: String,
+    device_token: Option<String>,
+    pairing_code: Option<String>,
 ) -> Result<SetupConnectResult, CommandError> {
-    let slug = validate_setup_slug(&workspace_slug)?;
-    let token = validate_setup_token(&device_token)?;
+    let params = build_setup_connect_params(
+        &workspace_slug,
+        device_token.as_deref(),
+        pairing_code.as_deref(),
+    )?;
+    drop(workspace_slug);
     drop(device_token);
-    let params = json!({
-        "workspace_slug": slug,
-        "device_token": token,
-    });
-    drop(token);
+    drop(pairing_code);
     let result = setup_ipc_request("setup_connect_workspace", params).await?;
     let wire: SetupConnectWire =
         serde_json::from_value(result).map_err(|_| setup_invalid_agent_response())?;
@@ -2020,6 +2057,23 @@ mod tests {
             assert_eq!(err.code, "invalid_request");
             assert!(!err.message.contains("bad"));
         }
+        assert_eq!(validate_setup_pairing_code("012345").unwrap(), "012345");
+        for bad in [
+            "",
+            "12345",
+            "1234567",
+            "12345a",
+            " 123456",
+            "123456 ",
+            "１２３４５６",
+            "12345\n",
+        ] {
+            let err = validate_setup_pairing_code(bad).unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+            if !bad.trim().is_empty() {
+                assert!(!err.message.contains(bad.trim()));
+            }
+        }
         assert_eq!(
             validate_setup_path("C:\\Games\\Valorant\\valorant.exe", true).unwrap(),
             "C:\\Games\\Valorant\\valorant.exe"
@@ -2069,6 +2123,31 @@ mod tests {
         assert_eq!(validate_optional_setup_args(None).unwrap(), None);
         assert!(validate_optional_setup_args(Some("a\nb".into())).is_err());
         assert!(validate_optional_setup_args(Some("a".repeat(MAX_SETUP_ARGS_LEN + 1))).is_err());
+    }
+
+    #[test]
+    fn setup_connect_params_accept_either_credential_and_reject_ambiguity() {
+        let paired = build_setup_connect_params("  neon-arcade ", None, Some("012345")).unwrap();
+        assert_eq!(
+            paired,
+            json!({"workspace_slug": "neon-arcade", "pairing_code": "012345"})
+        );
+        let token = build_setup_connect_params("neon-arcade", Some("  ggdev_secret_token  "), None)
+            .unwrap();
+        assert_eq!(
+            token,
+            json!({"workspace_slug": "neon-arcade", "device_token": "ggdev_secret_token"})
+        );
+
+        for (token, code) in [(None, None), (Some("ggdev_top_secret"), Some("012345"))] {
+            let err = build_setup_connect_params("neon-arcade", token, code).unwrap_err();
+            assert_eq!(err.code, "invalid_request");
+            assert!(!err.message.contains("ggdev_top_secret"));
+            assert!(!err.message.contains("012345"));
+        }
+        let err = build_setup_connect_params("neon-arcade", None, Some("12345")).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(!err.message.contains("12345"));
     }
 
     #[test]

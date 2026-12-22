@@ -110,7 +110,10 @@ class TauriBackend implements KioskBackend {
   setup_connect_workspace(args: SetupConnectArgs): Promise<SetupConnectResult> {
     return this.invoke("setup_connect_workspace", {
       workspace_slug: args.workspace_slug,
-      device_token: args.device_token,
+      // Send explicit nulls so either credential form deserializes as an
+      // Option<String>; the unselected field never carries a secret.
+      device_token: args.device_token ?? null,
+      pairing_code: args.pairing_code ?? null,
     });
   }
 

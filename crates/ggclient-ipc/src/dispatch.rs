@@ -114,8 +114,9 @@ pub trait IpcHandler: Send + Sync {
         Err(IpcError::unsupported_method("get_setup_state"))
     }
 
-    /// Validates the supplied device token against `GET /device/me` and, on
-    /// match, persists provisioning + cached café identity.
+    /// Exchanges an optional pairing code for a device token, validates the
+    /// credential against `GET /device/me` and, on match, persists
+    /// provisioning + cached café identity.
     async fn setup_connect_workspace(
         &self,
         _params: &SetupConnectParams,
@@ -306,8 +307,13 @@ fn parse_setup_connect_params(
     params: &Value,
     method: &str,
 ) -> Result<SetupConnectParams, IpcError> {
+    if !params.is_object() {
+        return Err(IpcError::invalid_request(format!(
+            "invalid params for {method}: expected an object"
+        )));
+    }
     let parsed: SetupConnectParams = serde_json::from_value(params.clone())
-        .map_err(|e| IpcError::invalid_request(format!("invalid params for {method}: {e}")))?;
+        .map_err(|_| IpcError::invalid_request(format!("invalid params for {method}")))?;
     parsed.validate()?;
     Ok(parsed)
 }

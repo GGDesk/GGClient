@@ -468,17 +468,21 @@ CLI remains supported and writes the same provisioning + workspace cache.
    kiosk mode. Once `setup_complete` succeeds, setup is permanently marked
    complete (idempotent on re-run) and the kiosk transitions to login.
    Maintenance/lockdown overlay restoration on reload is unchanged.
-2. **Connect workspace.** Staff enter the workspace slug and the device token
-   from GGDesk Panel. The agent validates them with `GET /device/me`, requires
-   `tenant.slug` to match the slug case-insensitively, and rejects any
-   mismatch or invalid token with the generic `workspace_connect_failed`
-   (`Workspace or device token is invalid.`) without storing the token. On
-   success the existing `provision()` flow persists the protected token and
-   caches tenant slug/name/branch; the wizard shows the café name from the
-   validated tenant. `get_status` exposes `workspace_name` (café/tenant name,
-   falling back to `GGDesk Station` only when unknown), `needs_setup` and
-   `setup_completed`; sync refreshes the cached café name without overwriting
-   local paths.
+2. **Connect workspace.** Staff enter the workspace slug and either the
+   short-lived 6-digit pairing code generated in GGDesk Panel (primary) or,
+   behind the secondary **Use device token instead** toggle, the legacy device
+   token. For a pairing code the agent calls unauthenticated
+   `POST /device/pair` with `{workspace_slug, code}` and then runs the returned
+   raw token through the same `GET /device/me` validation. The agent requires
+   `tenant.slug` to match the slug case-insensitively and rejects any mismatch
+   or invalid credential with the generic `workspace_connect_failed` without
+   storing anything. On success the existing `provision()` flow persists the
+   protected token and caches tenant slug/name/branch; the wizard shows the
+   café name from the validated tenant. Pairing codes and tokens are never
+   logged, journaled or echoed. `get_status` exposes `workspace_name`
+   (café/tenant name, falling back to `GGDesk Station` only when unknown),
+   `needs_setup` and `setup_completed`; sync refreshes the cached café name
+   without overwriting local paths.
 3. **Game paths.** Step 2 lists games from `get_setup_games`: when connected
    the agent calls `GET /device/workspace` and returns enabled panel games
    with `path_added` true when an effective executable path exists. When the
@@ -975,9 +979,10 @@ and the next cycle retries from persisted state.
   (`game_paths`/`workspace_games`/`game_assignments`) and are never returned
   over IPC or written to logs/journal. First-run `setup_set_game_path` is the
   single write-only path-bearing IPC request; its responses carry only
-  `path_added`/`path_source`. The device token submitted to
-  `setup_connect_workspace` is validated, then stored only via the existing
-  protected token file and dropped; it is never journaled or echoed.
+  `path_added`/`path_source`. The pairing code or device token submitted to
+  `setup_connect_workspace` is validated and exchanged (for pairing codes)
+  without logging or journaling either secret; only the resulting raw device
+  token is stored via the existing protected token file and then dropped.
 - Staff passwords are never logged, audited, journaled, stored in SQLite or
   included in `Debug`/IPC errors. The `GGKiosk` account password is generated
   from the OS RNG, passed only to `NetUserSetInfo` and the LSA `DefaultPassword`
